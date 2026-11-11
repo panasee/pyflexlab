@@ -523,7 +523,6 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         """
         set the specific parameters for delta mode
         """
-        self.mea_mode = "delta"
         self.meter.delta_unit = delta_unit
         self.meter.delta_buffer_points = trace_pts
 
@@ -532,12 +531,34 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         self.meter.delta_measurement_sets = delta_mea_sets
         self.meter.delta_compliance_abort = delta_compliance_abort
         self.meter.delta_cold_switch = delta_cold_switch
+        self.mea_mode = "delta"
 
     def output_switch(self, switch: bool | Literal["on", "off", "ON", "OFF"]):
         """
         switch the output on or off (not suitable for special modes)
         """
         switch = SWITCH_DICT.get(switch, False) if isinstance(switch, str) else switch
+
+        pulse_kind = getattr(self.meter, "_pulse_kind", None)
+        pulse_stage = getattr(self.meter, "_pulse_stage", None)
+        if pulse_kind in ("waveform", "list") and (
+            pulse_stage in ("arming", "armed", "starting", "started")
+            or (pulse_kind == "list" and pulse_stage == "stopped")
+        ):
+            if switch:
+                raise RuntimeError("Use the pulse session's start/trigger methods")
+            if pulse_kind == "list":
+                self.meter.abort_list_pulse()
+                self.info_dict["output_status"] = False
+            else:
+                self.abort_waveform_pulse()
+            return
+
+        if getattr(self, "_waveform_pulse_session", False):
+            if not switch:
+                self.abort_waveform_pulse()
+                return
+            raise RuntimeError("Use start_waveform_pulse() for the configured pulse session")
 
         if self.info_dict["output_status"] == switch:
             return
@@ -742,41 +763,78 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         compliance: float | str | None = None,
         freq: float | str,
         wait_for_finish: bool = True,
+        ranging: Literal["fixed", "best"] = "fixed",
+        source_range: float | str | None = None,
+        timeout: float | None = None,
     ):
         """
-        output a pulses sequence (square wave) with specified parameters
+        Output a square-wave burst, retaining the original blocking API.
+
+        Fixed ranging is the default; an insufficient range now raises before
+        output starts. ``timeout`` is in seconds and applies only when waiting.
+        Waiting observes Wave Stopped, including a front-panel abort; it does
+        not prove every cycle was delivered. On timeout output is not silently
+        stopped or restarted: call abort_waveform_pulse() explicitly.
         """
-        bot_value = convert_unit(bot_value, "")[0]
-        top_value = convert_unit(top_value, "")[0]
-        pulse_width = convert_unit(pulse_width, "s")[0]
-        if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
-            self.meter.source_compliance = compliance
-        freq = convert_unit(freq, "Hz")[0]
-        pulse_count = int(pulse_count)
-        offset = (bot_value + top_value) / 2
-        amp = (top_value - bot_value) / 2
-        period = 1 / freq
-        logger.validate(
-            pulse_width <= period,
-            "pulse width should be less than or equal to the period",
+        # Validate the optional wait before any configuration/output side effects.
+        if timeout is not None and (not np.isfinite(timeout) or timeout <= 0 or timeout > 1e9):
+            raise ValueError("timeout must be finite, positive and <= 1e9 seconds")
+        self.configure_waveform_pulse(
+            bot_value=bot_value, top_value=top_value, pulse_width=pulse_width,
+            pulse_count=pulse_count, compliance=compliance, freq=freq,
+            ranging=ranging, source_range=source_range,
         )
-        self.meter.operation_event_enabled = 128 # OSB listens to end of wave
-        self.meter.srq_event_enabled = 128 # SRQ listens to OSB
-        self.meter.waveform_function = "square"
-        self.meter.waveform_frequency = freq
-        self.meter.waveform_dutycycle = pulse_width / period * 100
-        self.meter.waveform_amplitude = amp
-        self.meter.waveform_offset = offset
-        self.meter.waveform_ranging = "fixed"
-        self.meter.waveform_duration_cycles = pulse_count
-        # no external trigger
-        self.meter.waveform_external_trigger = False
-        self.meter.waveform_arm()
-        self.meter.waveform_start()
-        # wait for the waveform to finish
+        self.arm_waveform_pulse()
+        self.start_waveform_pulse()
         if wait_for_finish:
-            self.meter.adapter.wait_for_srq()
+            self.wait_waveform_stopped(timeout=timeout)
+
+    def configure_waveform_pulse(
+        self, *, bot_value, top_value, pulse_width, pulse_count, freq,
+        compliance=None, ranging="fixed", source_range=None,
+        external_trigger=False, trigger_line=1, inactive_value=0.0,
+        ignore_retrigger=True,
+    ):
+        """Configure only, with the same unit strings as pulse_output().
+
+        External-trigger inactive_value is dimensionless (-1..1), not current.
+        The source must be off; no implicit abort, reset or output toggling.
+        """
+        self.meter.configure_waveform_pulse(
+            bot_value=convert_unit(bot_value, "")[0],
+            top_value=convert_unit(top_value, "")[0],
+            pulse_width=convert_unit(pulse_width, "s")[0],
+            pulse_count=pulse_count, freq=convert_unit(freq, "Hz")[0],
+            compliance=None if compliance is None else convert_unit(compliance, "")[0],
+            ranging=ranging,
+            source_range=None if source_range is None else convert_unit(source_range, "")[0],
+            external_trigger=external_trigger, trigger_line=trigger_line,
+            inactive_value=inactive_value, ignore_retrigger=ignore_retrigger,
+        )
+        self._waveform_pulse_session = True
+        self.info_dict["ac_dc"] = "ac"
+        self.info_dict["output_status"] = False
+
+    def arm_waveform_pulse(self):
+        """Prepare the configured pulse waveform without starting it."""
+        self.meter.arm_waveform_pulse()
+
+    def start_waveform_pulse(self):
+        """Start a burst, or enter external-trigger waiting, once per session."""
+        self.meter.start_waveform_pulse()
+        self.info_dict["output_status"] = True
+
+    def wait_waveform_stopped(self, timeout=None):
+        """Wait for WAVE to stop (seconds); not a per-external-pulse wait."""
+        self.meter.wait_waveform_stopped(timeout=timeout)
+        self.info_dict["output_status"] = False
+        self._waveform_pulse_session = False
+
+    def abort_waveform_pulse(self):
+        """Disarm WAVE and disable output, irrespective of cached output state."""
+        self.meter.abort_waveform_pulse()
+        self.info_dict["output_status"] = False
+        self._waveform_pulse_session = False
 
     def sense(self, type_str: Literal["volt"] = "volt"):
         if self.mea_mode == "normal":
@@ -785,7 +843,7 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
             return self.meter.delta_sense
 
     def shutdown(self):
-        if self.info_dict["output_status"]:
+        if getattr(self, "_waveform_pulse_session", False) or self.info_dict["output_status"]:
             self.output_switch("off")
         self.meter.shutdown()
 

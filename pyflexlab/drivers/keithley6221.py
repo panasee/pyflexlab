@@ -23,6 +23,7 @@
 #
 
 import logging
+import math
 import time
 from warnings import warn
 
@@ -32,6 +33,7 @@ from pymeasure.instruments import Instrument, SCPIMixin
 from pymeasure.errors import RangeException
 from pymeasure.instruments.validators import (
     truncated_range,
+    strict_range,
     strict_discrete_set,
     joined_validators,
 )
@@ -40,6 +42,41 @@ from pymeasure.instruments.keithley.buffer import KeithleyBuffer
 
 log = logging.getLogger(__name__)
 log.addHandler(logging.NullHandler())
+
+
+def _pulse_number(name, value, lower, upper):
+    """Validate new pulse APIs without the legacy setters' silent clipping."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a number, not a boolean")
+    value = float(value)
+    if not math.isfinite(value) or not lower <= value <= upper:
+        raise ValueError(f"{name} must be finite and between {lower} and {upper}")
+    return value
+
+
+def _pulse_count(value, maximum):
+    number = _pulse_number("pulse_count", value, 1, maximum)
+    if not number.is_integer():
+        raise ValueError("pulse_count must be an integer")
+    return int(number)
+
+
+def _marker_phase(value):
+    # Accept the old signed-angle convention, but send the documented 0..360.
+    value = _pulse_number("phase", value, -180, 360)
+    return value + 360 if value < 0 else value
+
+
+def _delta_count(value, limits):
+    value = strict_range(value, limits)
+    if isinstance(value, (bool, np.bool_)) or int(value) != value:
+        raise ValueError(f"Expected an integer count, got {value!r}")
+    return int(value)
+
+
+def _delta_switch_reply(value):
+    """Normalize numeric and textual replies for the ON/OFF property mapping."""
+    return {0: "OFF", 1: "ON", "OFF": "OFF", "ON": "ON"}[value]
 
 
 class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
@@ -79,6 +116,8 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
 
     def __init__(self, adapter, name="Keithley 6221 SourceMeter", **kwargs):
         super().__init__(adapter, name, **kwargs)
+        self._pulse_kind = None
+        self._pulse_stage = "unconfigured"
 
     ##########
     # OUTPUT #
@@ -181,7 +220,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         ":SOUR:DELT:HIGH?",
         ":SOUR:DELT:HIGH %g",
         """ A floating point property that controls the delta high source value in Amps. """,
-        validator=truncated_range,
+        validator=strict_range,
         values=[0, 0.105],
     )
 
@@ -189,7 +228,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         ":SOUR:DELT:LOW?",
         ":SOUR:DELT:LOW %g",
         """ A floating point property that controls the delta low source value in Amps. By default, the low source value is minus the high source value.""",
-        validator=truncated_range,
+        validator=strict_range,
         values=[-0.105, 0],
     )
 
@@ -197,7 +236,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         ":SOUR:DELT:DELay?",
         ":SOUR:DELT:DELay %s",
         """ A floating point property that controls the delta delay in seconds. Can be a value between 0 and 9999.999, or "INF" for infinite delay.""",
-        validator=joined_validators(truncated_range, strict_discrete_set),
+        validator=joined_validators(strict_range, strict_discrete_set),
         values=([0, 9999.999], ["INF"]),
     )
 
@@ -205,7 +244,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         ":SOUR:DELT:COUN?",
         ":SOUR:DELT:COUN %s",
         """ An integer property that controls the number of cycles to run for the delta measurements. Can be a value between 1 and 65536, or "INF" for infinite cycles.""",
-        validator=joined_validators(truncated_range, strict_discrete_set),
+        validator=joined_validators(_delta_count, strict_discrete_set),
         values=([1, 65536], ["INF"]),
     )
 
@@ -213,7 +252,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         ":SOUR:SWEep:COUN?",
         ":SOUR:SWEep:COUN %s",
         """ An integer property that controls the number of measurement sets to repeat for the delta measurements. Can be a value between 1 and 65536, or "INF" for infinite sets.""",
-        validator=joined_validators(truncated_range, strict_discrete_set),
+        validator=joined_validators(_delta_count, strict_discrete_set),
         values=([1, 65536], ["INF"]),
     )
 
@@ -223,6 +262,7 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         """ A boolean property that controls whether the compliance abort is turned on or off. Valid values True (on) or False (off). """,
         values={True: "ON", False: "OFF"},
         map_values=True,
+        get_process=_delta_switch_reply,
     )
 
     delta_cold_switch = Instrument.control(
@@ -231,13 +271,14 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         """ A boolean property that controls whether the cold switching mode is turned on or off. Valid values True (on) or False (off). """,
         values={True: "ON", False: "OFF"},
         map_values=True,
+        get_process=_delta_switch_reply,
     )
 
     delta_buffer_points = Instrument.control(
         "TRAC:POIN?",
         "TRAC:POIN %d",
         """ A integer property that controls the size of the buffer. (Buffer size should be the same value as Delta count.) Can be a value between 1 and 1000000. """,
-        validator=truncated_range,
+        validator=_delta_count,
         values=[1, 1000000],
     )
 
@@ -372,9 +413,8 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
     waveform_phasemarker_phase = Instrument.control(
         ":SOUR:WAVE:PMAR?",
         ":SOUR:WAVE:PMAR %g",
-        """ A numerical property that controls the phase of the phase marker.""",
-        validator=truncated_range,
-        values=[-180, 180],
+        """Phase in degrees (0..360); legacy -180..0 angles are normalized.""",
+        set_process=_marker_phase,
     )
     waveform_phasemarker_line = Instrument.control(
         ":SOUR:WAVE:PMAR:OLIN?",
@@ -394,6 +434,25 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         map_values=True,
     )
 
+    waveform_trigger_line = Instrument.control(
+        ":SOUR:WAVE:EXTR:ILIN?", ":SOUR:WAVE:EXTR:ILIN %d",
+        """External WAVE trigger line, 1..6, or 0 to disconnect the input.""",
+        validator=strict_discrete_set, values=list(range(7)), cast=int,
+    )
+    waveform_ignore_retrigger = Instrument.control(
+        ":SOUR:WAVE:EXTR:IGN?", ":SOUR:WAVE:EXTR:IGN %d",
+        """Ignore incoming hardware triggers while a waveform is running.""",
+        validator=strict_discrete_set, values={True: 1, False: 0}, map_values=True,
+    )
+    waveform_inactive_value = Instrument.control(
+        ":SOUR:WAVE:EXTR:IVAL?", ":SOUR:WAVE:EXTR:IVAL %g",
+        """Normalized external-trigger idle level (-1..1), NOT amperes.
+
+        Its physical current depends on the waveform amplitude and offset.
+        """,
+        set_process=lambda value: _pulse_number("inactive_value", value, -1, 1),
+    )
+
     def waveform_arm(self):
         """Arm the current waveform function."""
         self.write(":SOUR:WAVE:ARM")
@@ -405,6 +464,264 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
     def waveform_abort(self):
         """Abort the waveform output and disarm the waveform function."""
         self.write(":SOUR:WAVE:ABOR")
+
+    def _check_pulse_errors(self):
+        errors = self.check_errors()
+        if errors:
+            raise RuntimeError(f"6221 pulse command error(s): {errors}")
+
+    def _require_pulse_stage(self, kind, *stages):
+        if self._pulse_kind != kind or self._pulse_stage not in stages:
+            raise RuntimeError(
+                f"Expected {kind} pulse state {stages}, got "
+                f"{self._pulse_kind}/{self._pulse_stage}"
+            )
+
+    def _require_pulse_output_off(self):
+        if self._pulse_stage in ("armed", "arming", "starting") or (
+            self._pulse_kind == "list" and self._pulse_stage == "started"
+        ):
+            raise RuntimeError("Stop the existing pulse session before reconfiguring")
+        self._check_pulse_errors()
+        if self.source_enabled:
+            raise RuntimeError("Turn the 6221 output off before configuring pulses")
+
+    def _validate_pulse_range(self, peak, ranging, source_range):
+        if ranging not in ("fixed", "best"):
+            raise ValueError("ranging must be 'fixed' or 'best'")
+        if source_range is not None:
+            source_range = _pulse_number("source_range", source_range, 2e-9, .105)
+            if ranging != "fixed":
+                raise ValueError("source_range requires ranging='fixed'")
+        if ranging == "fixed":
+            selected = self.source_range if source_range is None else source_range
+            if peak > 1.05 * selected:
+                raise ValueError(
+                    f"Pulse peak {peak:g} A exceeds fixed range {selected:g} A; "
+                    "select a sufficient source_range or ranging='best'"
+                )
+        return source_range
+
+    def configure_waveform_pulse(
+        self, *, bot_value, top_value, pulse_width, pulse_count, freq,
+        compliance=None, ranging="fixed", source_range=None,
+        external_trigger=False, trigger_line=1, inactive_value=0.0,
+        ignore_retrigger=True,
+    ):
+        """Configure a square-wave burst without arming or enabling output.
+
+        Values use SI units. ``pulse_width`` is time at ``top_value`` and
+        ``pulse_count`` counts full periods, including the low portion.
+        The output must already be off. Fixed ranging remains the default.
+        In external mode, ARM/INIT is needed once, then Trigger Link pulses
+        repeat the burst. ``inactive_value`` is normalized, not amperes.
+        This API owns the operation-event/SRQ masks during the pulse session.
+        """
+        bottom = _pulse_number("bot_value", bot_value, -.105, .105)
+        top = _pulse_number("top_value", top_value, -.105, .105)
+        frequency = _pulse_number("freq", freq, 1e-3, 1e5)
+        width = _pulse_number("pulse_width", pulse_width, 0, 1 / frequency)
+        if width == 0:
+            raise ValueError("pulse_width must be positive")
+        count = _pulse_count(pulse_count, 99999999900)
+        duration = count / frequency
+        if duration > 999999.999:
+            raise ValueError("pulse duration exceeds 999999.999 seconds")
+        amplitude = (top - bottom) / 2
+        if amplitude < 2e-12:
+            raise ValueError("top_value must exceed bot_value by at least 4e-12 A")
+        if compliance is not None:
+            compliance = _pulse_number("compliance", compliance, .1, 105)
+        if not isinstance(external_trigger, bool) or not isinstance(ignore_retrigger, bool):
+            raise ValueError("external_trigger and ignore_retrigger must be booleans")
+        if isinstance(trigger_line, bool) or trigger_line not in range(1, 7):
+            raise ValueError("trigger_line must be an integer from 1 to 6")
+        inactive = _pulse_number("inactive_value", inactive_value, -1, 1)
+        self._require_pulse_output_off()
+        source_range = self._validate_pulse_range(
+            max(abs(bottom), abs(top)), ranging, source_range,
+        )
+        if external_trigger and self.waveform_use_phasemarker:
+            if trigger_line == self.waveform_phasemarker_line:
+                raise ValueError("External trigger line conflicts with phase marker output")
+
+        self._pulse_kind, self._pulse_stage = "waveform", "configuring"
+        # Clear the previous offset/amplitude while OFF before reducing range.
+        # Otherwise intermediate old-offset/new-amplitude combinations can fail.
+        self.waveform_offset = 0
+        self.waveform_amplitude = 2e-12
+        if source_range is not None:
+            self.source_range = source_range
+        self.waveform_ranging = ranging
+        if compliance is not None:
+            self.source_compliance = compliance
+        self.waveform_function = "square"
+        self.waveform_frequency = frequency
+        self.waveform_dutycycle = width * frequency * 100
+        self.waveform_amplitude = amplitude
+        self.waveform_offset = (bottom + top) / 2
+        self.waveform_duration_cycles = count
+        self.waveform_external_trigger = external_trigger
+        if external_trigger:
+            self.waveform_trigger_line = trigger_line
+            self.waveform_inactive_value = inactive
+            self.waveform_ignore_retrigger = ignore_retrigger
+        self._check_pulse_errors()
+        self._pulse_duration = duration
+        self._pulse_external = external_trigger
+        self._pulse_stage = "configured"
+
+    def _prepare_pulse_events(self, mask):
+        self._check_pulse_errors()
+        # Read-to-clear; do not use *CLS, which would discard error evidence.
+        self.operation_events
+        self.operation_event_enabled = mask
+        self.srq_event_enabled = 128
+
+    def arm_waveform_pulse(self):
+        """Arm a configured burst. Does not send WAVE:INIT."""
+        self._require_pulse_stage("waveform", "configured")
+        self._prepare_pulse_events(128)  # WStop, not a per-cycle event
+        self._pulse_stage = "arming"
+        self.waveform_arm()
+        self._check_pulse_errors()
+        self._pulse_stage = "armed"
+
+    def start_waveform_pulse(self):
+        """Start once; in external mode this enables waiting for hardware triggers."""
+        self._require_pulse_stage("waveform", "armed")
+        self._check_pulse_errors()
+        self.operation_events  # discard events predating this start
+        self._pulse_stage = "starting"
+        self.waveform_start()
+        self._check_pulse_errors()
+        self._pulse_stage = "started"
+
+    def wait_waveform_stopped(self, timeout=None):
+        """Wait for WStop using VISA SRQ; timeout is in seconds.
+
+        WStop does NOT distinguish natural expiry from a front-panel abort.
+        It is not an end-of-burst notification in external retrigger mode.
+        A timeout or communication error propagates and does not stop output;
+        use abort_waveform_pulse explicitly (normally in a finally block).
+        """
+        self._require_pulse_stage("waveform", "started")
+        if timeout is None:
+            if self._pulse_external:
+                raise ValueError("External mode requires an explicit stop-wait timeout")
+            timeout = max(25, self._pulse_duration + 5)
+        timeout = _pulse_number("timeout", timeout, 1e-6, 1e9)
+        self.adapter.wait_for_srq(timeout=timeout)
+        events = self.operation_events
+        self._check_pulse_errors()
+        if not events & 128:
+            raise RuntimeError(f"SRQ without Wave Stopped event (events={events})")
+        if self.source_enabled:
+            raise RuntimeError("Wave Stopped event received but output is still enabled")
+        self._pulse_stage = "stopped"
+
+    def abort_waveform_pulse(self):
+        """Explicitly abort/disarm WAVE and turn output off, even after a timeout."""
+        self.waveform_abort()
+        self._pulse_stage = "aborted"
+        self._check_pulse_errors()
+
+    def configure_list_pulse(
+        self, *, base_current, pulse_current, pulse_width, compliance,
+        base_delay=.001, pulse_count=1, ranging="fixed", source_range=None,
+    ):
+        """Configure an opt-in BUS-triggered three-point LIST sweep (SI units).
+
+        Each BUS trigger runs base -> pulse -> base with the specified delays.
+        Delays must be >=1 ms; actual dwell includes instrument overhead.
+        ``pulse_count`` is the number of BUS-triggered sweeps, or 'INF'.
+        Final sequence completion leaves output ON at ZERO, even for a nonzero
+        base_current. Between-sweep bias and timing require device validation.
+        No output is enabled here; arm_list_pulse WILL enable the output.
+        """
+        base = _pulse_number("base_current", base_current, -.105, .105)
+        pulse = _pulse_number("pulse_current", pulse_current, -.105, .105)
+        width = _pulse_number("pulse_width", pulse_width, .001, 999.9999)
+        delay = _pulse_number("base_delay", base_delay, .001, 999.9999)
+        compliance = _pulse_number("compliance", compliance, .1, 105)
+        count = "INF" if pulse_count == "INF" else _pulse_count(pulse_count, 9999)
+        self._require_pulse_output_off()
+        source_range = self._validate_pulse_range(
+            max(abs(base), abs(pulse)), ranging, source_range,
+        )
+        self._pulse_kind, self._pulse_stage = "list", "configuring"
+        if source_range is not None:
+            self.source_range = source_range
+        self.source_compliance = compliance
+        self.source_current = base
+        self.write(":SOUR:SWE:SPAC LIST")
+        self.write(f":SOUR:SWE:RANG {ranging.upper()}")
+        self.write(f":SOUR:LIST:CURR {base:g},{pulse:g},{base:g}")
+        self.write(f":SOUR:LIST:DEL {delay:g},{width:g},{delay:g}")
+        self.write(":SOUR:LIST:COMP " + ",".join([f"{compliance:g}"] * 3))
+        self.write(f":SOUR:SWE:COUN {count}")
+        self.write(":SOUR:SWE:CAB ON")
+        self.trigger_on_bus()
+        self._check_pulse_errors()
+        self._list_pulse_count = count
+        self._pulse_stage = "configured"
+
+    def arm_list_pulse(self):
+        """Arm the LIST sweep and ENABLE output; call only once per session."""
+        self._require_pulse_stage("list", "configured")
+        self._prepare_pulse_events(6)  # sweep done or aborted
+        self._pulse_stage = "arming"
+        self.write(":SOUR:SWE:ARM")
+        self._check_pulse_errors()
+        self._pulse_stage = "armed"
+
+    def start_list_pulse(self):
+        """Enter the trigger model once, waiting for the first BUS trigger."""
+        self._require_pulse_stage("list", "armed")
+        self._check_pulse_errors()
+        self.operation_events
+        self._pulse_stage = "starting"
+        self.write(":INIT")
+        # Do not issue queries while the sweep trigger model is active: the
+        # manual warns most commands are deferred until returning to idle.
+        self._pulse_stage = "started"
+
+    def trigger_list_pulse(self):
+        """Send only *TRG, without ARM/INIT or output switching.
+
+        Caller must ensure the previous sweep finished before retriggering.
+        This method does not acknowledge completion of an individual pulse.
+        """
+        self._require_pulse_stage("list", "started")
+        self.trigger()
+
+    def wait_list_pulse_sequence(self, timeout=25):
+        """Wait for ALL configured sweeps, not one pulse; timeout in seconds.
+
+        Requires a VISA backend supporting SRQ. A stopped-on-compliance or
+        aborted sweep raises; no automatic retry or output shutdown is made.
+        Per-pulse completion during a repeating BUS sequence is deliberately
+        not inferred from Sweep Done, which refers to the full sweep count.
+        """
+        self._require_pulse_stage("list", "started")
+        if self._list_pulse_count == "INF":
+            raise ValueError("An infinite sequence has no sequence-complete event")
+        timeout = _pulse_number("timeout", timeout, 1e-6, 1e9)
+        self.adapter.wait_for_srq(timeout=timeout)
+        events = self.operation_events
+        self._check_pulse_errors()
+        if events & 4:
+            self._pulse_stage = "aborted"
+            raise RuntimeError("6221 list pulse sweep aborted")
+        if not events & 2:
+            raise RuntimeError(f"SRQ without Sweep Done event (events={events})")
+        self._pulse_stage = "stopped"
+
+    def abort_list_pulse(self):
+        """Abort/disarm the LIST sequence, set zero current and turn output off."""
+        self.write(":SOUR:SWE:ABOR")
+        self._pulse_stage = "aborted"
+        self._check_pulse_errors()
 
     def define_arbitary_waveform(self, datapoints, location=1):
         """Define the data points for the arbitrary waveform and copy the
@@ -504,7 +821,8 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
         """Configures the trigger to detect events based on the bus
         trigger, which can be activated by :meth:`~.trigger`.
         """
-        self.write(":ARM:SOUR BUS;:TRIG:SOUR BUS;")
+        # BUS is an ARM-layer source. The trigger layer accepts only IMM/TLIN.
+        self.write(":ARM:SOUR BUS;:TRIG:SOUR IMM;")
 
     def set_timed_arm(self, interval):
         """Sets up the measurement to be taken with the internal
@@ -545,6 +863,11 @@ class Keithley6221(KeithleyBuffer, SCPIMixin, Instrument):
     def shutdown(self):
         """Disables the output."""
         log.info("Shutting down %s." % self.name)
+        if self._pulse_stage in ("arming", "armed", "starting", "started", "stopped"):
+            if self._pulse_kind == "list":
+                self.abort_list_pulse()
+            elif self._pulse_kind == "waveform":
+                self.abort_waveform_pulse()
         self.disable_source()
         super().shutdown()
 
