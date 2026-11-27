@@ -1291,6 +1291,7 @@ class MeasureManager(FileOrganizer):
         temperature_ramp_rate: float | None = None,
         special_mea: Literal["normal", "delta"] = "normal",
         vary_loop: bool = False,
+        continue_after_vary: bool = False,
         wait_before_vary: int = 7,
         source_wait: float = 0.05,
         manual_record_columns: Optional[list[str]] = None,
@@ -1334,6 +1335,7 @@ class MeasureManager(FileOrganizer):
                                 None keeps the controller's existing non-limited ramp behavior
             special_mea (Literal["normal", "delta"]): whether to do the special measurement, "delta" means the delta current-reversal measurement
             vary_loop (bool): whether to loop the varying, if True, the varying will be looped
+            continue_after_vary (bool): if True, run the vary once and keep reading real values after the endpoint until manually interrupted (cannot be combined with vary_loop=True; if paired with a finite sweep, the finite sweep still ends the run when exhausted)
             wait_before_vary (int): the wait time before varying
             source_wait (float): the wait time after source changes
             manual_record_columns (list[str]): the columns to be manually recorded, used for special measurement
@@ -1348,6 +1350,13 @@ class MeasureManager(FileOrganizer):
                     e.g. start magnetic field varying by calling mag_vary(),
                     add reverse=True to reverse the varying direction, used to do circular varying)
         """
+        if continue_after_vary and vary_loop:
+            logger.raise_error(
+                "continue_after_vary cannot be combined with vary_loop",
+                ValueError,
+                include_traceback=False,
+            )
+
         if special_mea == "delta":
             logger.info(
                 "use instance.instrs['6221'][0].delta_setup(**kwargs) to set customized parameters if needed AFTER this method"
@@ -1387,6 +1396,7 @@ class MeasureManager(FileOrganizer):
                     temperature_ramp_rate=temperature_ramp_rate,
                     special_mea=special_mea,
                     vary_loop=vary_loop,
+                    continue_after_vary=continue_after_vary,
                     measure_nickname=measure_nickname,
                     wait_before_vary=wait_before_vary,
                     source_wait=source_wait,
@@ -1412,6 +1422,7 @@ class MeasureManager(FileOrganizer):
                     temperature_ramp_rate=temperature_ramp_rate,
                     special_mea=special_mea,
                     vary_loop=vary_loop,
+                    continue_after_vary=continue_after_vary,
                     measure_nickname=measure_nickname,
                     wait_before_vary=wait_before_vary,
                     source_wait=source_wait,
@@ -1681,15 +1692,23 @@ class MeasureManager(FileOrganizer):
                 else:
                     raise ValueError("Vary module not recognized")
 
-                rec_lst.append(
-                    self.sense_apply(
-                        oth_mod["name"],
-                        if_during_vary=True,
-                        vary_criteria=vary_criteria,
-                        trigger=trigger_tuple,
-                        wait_before_vary=wait_before_vary,
+                if continue_after_vary:
+                    rec_lst.append(
+                        self.sense_apply(
+                            oth_mod["name"],
+                            if_during_vary=False,
+                        )
                     )
-                )
+                else:
+                    rec_lst.append(
+                        self.sense_apply(
+                            oth_mod["name"],
+                            if_during_vary=True,
+                            vary_criteria=vary_criteria,
+                            trigger=trigger_tuple,
+                            wait_before_vary=wait_before_vary,
+                        )
+                    )
                 record_col_idx += 1
             elif oth_mod["sweep_fix"] == "sweep":
                 if oth_mod["mode"] == "manual":

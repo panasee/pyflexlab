@@ -86,6 +86,7 @@ class RecipeOptions:
     allow_large_jump: bool | None = None
     with_timer: bool | None = None
     vary_loop: bool | None = None
+    continue_after_vary: bool | None = None
     wait_before_vary: float | None = None
     source_wait: float | None = None
     extra_measure_kwargs: dict[str, Any] = field(default_factory=dict)

@@ -362,8 +362,13 @@ class MeasureFlow(LegacyMeasureFlow):
             # print infos and register on_record hook for varying action
             if mea_dict["vary_mod"]:
                 vary_infos = MeasureFlow._extract_vary(mea_dict)
-                logger.validate("vary_loop" in recipe.measure_kwargs, "vary_loop setting not found")
-                logger.info(f"bound: {vary_infos[-1]}, loop: {recipe.measure_kwargs['vary_loop']}")
+                continue_after_vary = bool(recipe.measure_kwargs.get("continue_after_vary", False))
+                if not continue_after_vary:
+                    logger.validate("vary_loop" in recipe.measure_kwargs, "vary_loop setting not found")
+                vary_loop = bool(recipe.measure_kwargs.get("vary_loop", False))
+                logger.info(
+                    f"bound: {vary_infos[-1]}, loop: {vary_loop}, continue_after_vary: {continue_after_vary}"
+                )
                 vary_flag = False   
                 def start_varys(*args, **kwargs):
                     # only support one-start vary(all modules start at same time)

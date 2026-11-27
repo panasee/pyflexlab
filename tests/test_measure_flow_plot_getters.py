@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from pyomnix.data_process import DataManipulator
@@ -200,12 +202,22 @@ def test_mapped_plot_respects_explicit_string_mode(with_str):
     )
     obj = DataManipulator(1)
     obj.live_plot_init(*plot.init_args, **plot.init_kwargs)
-    if with_str:
+    with patch.object(obj, "live_plot_update", wraps=obj.live_plot_update) as spy:
         plot.update(obj, ("category", "2.5"))
+    spy.assert_called_once_with(
+        0, 0, 0, "category", "2.5", incremental=True, with_str=with_str
+    )
+    assert list(obj.go_f.data[0].x) == ["category"]
+    if with_str:
         assert list(obj.go_f.data[0].y) == ["2.5"]
     else:
-        with pytest.raises(ValueError, match="could not convert string to float"):
-            plot.update(obj, ("category", "2.5"))
+        # PyOmnix incremental live_plot_update accepts text/date coordinates
+        # without with_str while converting numeric strings to float32, and
+        # still rejects non-string invalid objects.
+        assert list(obj.go_f.data[0].y) == [pytest.approx(2.5)]
+        assert np.asarray(obj.go_f.data[0].y).dtype.kind == "f"
+        with pytest.raises(TypeError):
+            plot.update(obj, (object(), "2.5"))
 
 
 def test_mapped_plot_does_not_hide_invalid_line_shapes():
