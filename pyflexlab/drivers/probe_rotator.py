@@ -213,7 +213,7 @@ class RotatorProbe:
         self,
         angle,
         *,
-        progress=True,
+        progress: Optional[bool] = None,
         axis_no=None,
         wait=True,
         angle_tolerance=0.02,
@@ -226,12 +226,15 @@ class RotatorProbe:
             angle (in degrees, 360): the angle to move to
             axis_no: the axis number (1)
             wait: whether to wait for the motion to finish
-            progress: (overwrite wait if True)whether to continuously monitor the motion
+            progress: whether to continuously monitor the motion with a progress bar.
+                Defaults to following `wait` (True when waiting, False when `wait=False`);
+                explicitly passing `progress=True` overwrites `wait=False`.
             angle_tolerance: finish tolerance in degrees for wait/progress
             wait_timeout: maximum wait time in seconds, or None to wait indefinitely
         """
         if axis_no is None:
             axis_no = self.axis_num
+        show_progress = wait if progress is None else progress
         initial_angle = self.curr_angle(axis_no=axis_no)
         delta_angle = angle - initial_angle
         delta_pulse = int(delta_angle * self._pulse_ratio / 360)
@@ -240,12 +243,12 @@ class RotatorProbe:
         )
         self._check_status(ret, "WJ_Move_Axis_Pulses")
         self.angle_set = angle
-        if wait or progress:
+        if wait or show_progress:
             wait_started = time.monotonic()
             while True:
                 running = self.if_running(axis_no=axis_no)
                 current_angle = self.curr_angle(axis_no=axis_no)
-                if progress:
+                if show_progress:
                     print_progress_bar(
                         current_angle - initial_angle,
                         angle - initial_angle,

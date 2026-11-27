@@ -276,3 +276,15 @@ def test_ramp_angle_waits_for_target_when_status_starts_false(monkeypatch):
 
     assert fake_api.calls.count(("get_axis_pulses", 1)) == 3
     assert rotator.angle_set == 91
+
+
+def test_ramp_angle_explicit_progress_true_waits_even_when_wait_is_false(monkeypatch):
+    rotator, fake_api = make_rotator(monkeypatch)
+    monkeypatch.setattr(probe_rotator.time, "sleep", lambda _seconds: None)
+    fake_api.status_sequence = [0, 0, 0]
+    fake_api.pulse_sequence = [12500, 12500, 12639]
+
+    rotator.ramp_angle(91, wait=False, progress=True)
+
+    assert fake_api.calls.count(("get_axis_pulses", 1)) == 3
+    assert rotator.angle_set == 91
