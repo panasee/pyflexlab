@@ -181,39 +181,71 @@ class MeasureFlow(LegacyMeasureFlow):
 
     def scan_recipe(
         self, plan: ScanPlan, recipe: MeasurementRecipe, *,
-        reading_columns: Sequence[str], wait: Callable[[], None] | None = None,
+        reading_columns: Sequence[str],
+        wait: Callable[[], None] | None = None,
+        fixed_source_columns: Sequence[str] = (),
     ) -> MeasurementRecipe:
-        """Adapt two manual I/V sweeps and sense modules to an indexed scan.
+        """Adapt two manual I/V sweeps, optional fixed sources/externals, and senses to an indexed scan.
 
         Build the ordinary recipe with MeasureModules/RecipeBuilder, ordering
-        the sources like plan.source_names, then pass this result to run_recipe.
-        This adapter owns sweep_tables, if_combine_gen, with_timer and
-        manual_record_columns. All instrument, naming, plot and shutdown options
-        stay on the ordinary recipe. AC senses require four reading column names.
+        the manual sweep sources like plan.source_names, then pass this result to
+        run_recipe. Optional fixed I/V sources (e.g. fixed V_ds / I_ds) are named
+        in fixed_source_columns (in module order) and placed right before
+        elapsed_s. Optional fixed external modules (B_fixed, T_fixed, a_fixed)
+        are appended at the end of reading_columns. This adapter owns sweep_tables,
+        if_combine_gen, with_timer and manual_record_columns. All instrument,
+        naming, plot and shutdown options stay on the ordinary recipe. AC senses
+        require four reading column names.
 
-        wait runs after both source generators advance and before any sensing;
+        wait runs after all source generators advance and before any sensing;
         source_wait still controls each source's own delay. after_prepare sees
         the recombined rows and their corrected sweep-column indices.
         """
         if recipe.record_source is not None:
             logger.raise_error("scan recipes require measurement modules", ValueError, include_traceback=False)
         sources, senses, externals = self.extract_info_mods(recipe.measure_mods, *recipe.args)
-        if len(sources) != 2 or externals or not senses or any(
-            not any(config["sweep_fix"] == "sweep" and config["mode"] == "manual"
-                    and config["ac_dc"] in ("ac", "dc") for config in source.values())
-            for source in sources
-        ):
-            logger.raise_error("scan recipes require two manual I/V sweeps and sense modules",
-                               ValueError, include_traceback=False)
-        if len(reading_columns) != sum(4 if sense["ac_dc"] == "ac" else 1 for sense in senses):
-            logger.raise_error("reading_columns must match the sense output width", ValueError, include_traceback=False)
-        columns = (*plan.columns, "elapsed_s", *reading_columns)
+
+        def _active_source_cfg(source: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+            active = [cfg for cfg in source.values() if cfg["sweep_fix"] is not None]
+            return active[0] if len(active) == 1 else None
+
+        sweep_positions: list[int] = []
+        fixed_positions: list[int] = []
+        for idx, source in enumerate(sources):
+            cfg = _active_source_cfg(source)
+            if cfg is not None and cfg["sweep_fix"] == "sweep" and cfg["mode"] == "manual" and cfg["ac_dc"] in ("ac", "dc"):
+                sweep_positions.append(idx)
+            elif cfg is not None and cfg["sweep_fix"] == "fixed" and cfg["ac_dc"] in ("ac", "dc"):
+                fixed_positions.append(idx)
+            else:
+                logger.raise_error(
+                    "scan recipes require two manual I/V sweeps, optional fixed I/V sources, and sense modules",
+                    ValueError, include_traceback=False,
+                )
+
+        if len(sweep_positions) != 2 or not senses or any(ext["sweep_fix"] != "fixed" for ext in externals):
+            logger.raise_error(
+                "scan recipes require two manual I/V sweeps, optional fixed I/V sources/externals, and sense modules",
+                ValueError, include_traceback=False,
+            )
+        if len(fixed_source_columns) != len(fixed_positions):
+            logger.raise_error("fixed_source_columns must match the fixed source count", ValueError, include_traceback=False)
+        expected_readings = sum(4 if sense["ac_dc"] == "ac" else 1 for sense in senses) + len(externals)
+        if len(reading_columns) != expected_readings:
+            logger.raise_error("reading_columns must match the sense and fixed-external output width", ValueError, include_traceback=False)
+        columns = (*plan.columns, *fixed_source_columns, "elapsed_s", *reading_columns)
         all_columns = (*columns, *recipe.extra_record_columns)
         if any(not isinstance(c, str) or not c for c in all_columns) or len(set(all_columns)) != len(all_columns):
             logger.raise_error("scan column names must be nonempty and unique", ValueError, include_traceback=False)
 
+        sweep_pos_tuple = tuple(sweep_positions)
+        source_count = len(sources)
+
         def prepare_scan(mea_dict: dict[str, Any]) -> None:
-            mea_dict["gen_lst"] = self.scan_records(plan, mea_dict["gen_lst"], wait=wait)
+            mea_dict["gen_lst"] = self.scan_records(
+                plan, mea_dict["gen_lst"], wait=wait,
+                source_count=source_count, sweep_positions=sweep_pos_tuple,
+            )
             # Plan indices precede the sources in scan rows, unlike ordinary rows.
             mea_dict["swp_idx"] = [columns.index(name) for name in plan.source_names]
 
@@ -233,15 +265,28 @@ class MeasureFlow(LegacyMeasureFlow):
     def scan_records(
         self, plan: ScanPlan, generators: Sequence[Iterator[Any]], *,
         wait: Callable[[], None] | None = None,
+        source_count: int = 2,
+        sweep_positions: Sequence[int] = (0, 1),
     ) -> Iterator[RecordTuple]:
         """Compose get_measure_dict's split generators; normally use scan_recipe.
 
-        The first two generators are manual sources using plan.sweep_tables,
-        followed by sense generators, with no timer. The shared combiner flattens
-        multi-value readings (e.g. lock-in X/Y/R/phase) just as in ordinary runs.
+        The first source_count generators are manual/fixed sources (two manual
+        sources at sweep_positions using plan.sweep_tables), followed by sense
+        and optional fixed-external generators, with no timer. The shared
+        combiner flattens multi-value readings (e.g. lock-in X/Y/R/phase) just
+        as in ordinary runs.
         """
-        source_rows = combined_generator_list(list(generators[:2]))
-        read_rows = combined_generator_list(list(generators[2:]))
+        sweep_positions = tuple(sweep_positions)
+        if (
+            len(sweep_positions) != 2
+            or len(set(sweep_positions)) != 2
+            or any(idx < 0 or idx >= source_count for idx in sweep_positions)
+            or len(generators) <= source_count
+        ):
+            logger.raise_error("invalid source generator layout for scan_records", ValueError, include_traceback=False)
+        fixed_positions = tuple(i for i in range(source_count) if i not in sweep_positions)
+        source_rows = combined_generator_list(list(generators[:source_count]))
+        read_rows = combined_generator_list(list(generators[source_count:]))
         with ExitStack() as cleanup:
             for generator in (*generators, source_rows, read_rows):
                 if hasattr(generator, "close"):
@@ -250,9 +295,13 @@ class MeasureFlow(LegacyMeasureFlow):
             for values in plan.points.itertuples(index=False, name=None):
                 try:
                     outputs = next(source_rows)
-                    if outputs != list(values[-2:]):
+                    swept = [outputs[i] for i in sweep_positions]
+                    if swept != list(values[-2:]):
                         logger.raise_error("source generators do not match the scan plan",
                                            ValueError, include_traceback=False)
+                    fixed_values = tuple(outputs[i] for i in fixed_positions)
+                    if not all(math.isfinite(v) for v in fixed_values):
+                        logger.raise_error("fixed source outputs must be finite", ValueError, include_traceback=False)
                     if wait is not None:
                         wait()
                     readings = next(read_rows)
@@ -263,7 +312,7 @@ class MeasureFlow(LegacyMeasureFlow):
                                        RuntimeError, include_traceback=False)
                 if not all(math.isfinite(v) for v in readings):
                     logger.raise_error("scan readings must be finite", ValueError, include_traceback=False)
-                yield (*values, time.monotonic() - start, *readings)
+                yield (*values, *fixed_values, time.monotonic() - start, *readings)
 
     def pulse_records(self, steps: Iterable[PulseStep], *, apply: Callable[[PulseStep], None],
                       restore_read: Callable[[], None], read: Callable[[], float],

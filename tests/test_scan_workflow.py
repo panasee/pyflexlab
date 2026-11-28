@@ -495,6 +495,106 @@ def test_explicit_non_visa_initialization_keeps_default_behavior(monkeypatch):
     assert calls == [True] and default._rm is manager
 
 
+@pytest.mark.parametrize("fixed_first", [True, False])
+def test_scan_recipe_supports_fixed_sources_and_fixed_externals(flow, tmp_path, monkeypatch, fixed_first):
+    template = Path(__file__).resolve().parents[1] / "pyflexlab/templates/measure_types.json"
+    monkeypatch.setattr(FileOrganizer, "measure_types_json", json.loads(template.read_text()))
+    flow._out_database_dir_proj = tmp_path
+    monkeypatch.setattr(flow, "add_measurement", lambda *a: None)
+
+    itc = SimpleNamespace(
+        ramp_to_temperature=Mock(),
+        temperature=295.0,
+    )
+    flow.instrs = {"itc": itc}
+
+    ds_meter = SimMeter()
+    tg_meter = SimMeter()
+    bg_meter = SimMeter()
+    state = {"ds": 0.0, "tg": 0.0, "bg": 0.0}
+
+    for key, meter in (("ds", ds_meter), ("tg", tg_meter), ("bg", bg_meter)):
+        meter.setup = Mock()
+        meter.output_switch = Mock()
+        meter.ramp_output = Mock()
+        meter.uni_output = Mock(side_effect=lambda v, *, key=key, **kw: state.__setitem__(key, v) or v)
+        meter.sense = Mock(side_effect=lambda type_str, *, key=key: state[key] * 1e-6 if key == "ds" else state[key] * 1e-10)
+
+    plan = MeasureManager.create_scan_plan([0.0, 0.1], [0.0], mode="roundtrip", source_names=("V_top", "V_bottom"))
+    fixed_mod = MeasureModules.fixed_voltage_source(-0.7, high=15, low=16, meter=ds_meter, compliance="2uA")
+    sweep_tg = MeasureModules.sweep_voltage_source(0.5, 0.1, high=18, low=0, sweepmode="manual", meter=tg_meter, compliance="4nA")
+    sweep_bg = MeasureModules.sweep_voltage_source(0.5, 0.1, high=12, low=0, sweepmode="manual", meter=bg_meter, compliance="4nA")
+    source_mods = (fixed_mod, sweep_tg, sweep_bg) if fixed_first else (sweep_tg, sweep_bg, fixed_mod)
+
+    base = assemble_recipe(
+        *source_mods,
+        MeasureModules.current_sense(high=15, low=16, meter=ds_meter, ac_dc="dc"),
+        MeasureModules.current_sense(high=18, low=0, meter=tg_meter, ac_dc="dc"),
+        MeasureModules.current_sense(high=12, low=0, meter=bg_meter, ac_dc="dc"),
+        MeasureModules.fixed_temperature(295.0),
+        options=RecipeOptions(source_wait=0, appendix_str="3src"),
+        shutdown=(ds_meter,),
+    )
+    recipe = flow.scan_recipe(
+        plan, base,
+        fixed_source_columns=("V_ds_set",),
+        reading_columns=("I_ds", "I_tg", "I_bg", "T"),
+    )
+    mea = flow.run_recipe(recipe)
+    assert mea["swp_idx"] == [8, 9]
+    frame = pd.read_csv(mea["file_path"])
+    assert tuple(frame.columns) == (*plan.columns, "V_ds_set", "elapsed_s", "I_ds", "I_tg", "I_bg", "T")
+    np.testing.assert_allclose(frame["V_top"], plan.points["V_top"])
+    np.testing.assert_allclose(frame["V_bottom"], plan.points["V_bottom"])
+    np.testing.assert_allclose(frame["V_ds_set"], -0.7)
+    np.testing.assert_allclose(frame["T"], 295.0)
+    itc.ramp_to_temperature.assert_called_once_with(295.0, wait=True)
+    ds_meter.output_switch.assert_called_once_with("off")
+
+
+def test_scan_recipe_rejects_invalid_fixed_columns_and_nonfixed_externals(flow, scan_hardware):
+    plan = MeasureManager.create_scan_plan([0.0, 0.1], [0.0])
+    # Extra fixed_source_columns when no fixed source exists
+    with pytest.raises(ValueError, match="fixed_source_columns"):
+        flow.scan_recipe(plan, scan_hardware.recipe, fixed_source_columns=("V_ds",), reading_columns=("V",))
+
+    # Fixed source present without matching fixed_source_columns
+    extra_src = SimMeter()
+    extra_src.setup = Mock()
+    recipe_with_fixed = assemble_recipe(
+        MeasureModules.fixed_voltage_source(-0.5, high=1, low=0, meter=extra_src, compliance="1mA"),
+        *(MeasureModules.sweep_voltage_source(.2, .1, high=1, low=0,
+            sweepmode="manual", meter=m, compliance="1mA") for m in scan_hardware.sources),
+        MeasureModules.voltage_sense(high=1, low=0, meter=scan_hardware.sense, ac_dc="dc"),
+        options=RecipeOptions(source_wait=0),
+    )
+    with pytest.raises(ValueError, match="fixed_source_columns"):
+        flow.scan_recipe(plan, recipe_with_fixed, reading_columns=("V",))
+    extra_src.setup.assert_not_called()
+
+    # Fixed external requires its column name in reading_columns
+    recipe_with_temp = assemble_recipe(
+        *(MeasureModules.sweep_voltage_source(.2, .1, high=1, low=0,
+            sweepmode="manual", meter=m, compliance="1mA") for m in scan_hardware.sources),
+        MeasureModules.voltage_sense(high=1, low=0, meter=scan_hardware.sense, ac_dc="dc"),
+        MeasureModules.fixed_temperature(300.0),
+        options=RecipeOptions(source_wait=0),
+    )
+    with pytest.raises(ValueError, match="column"):
+        flow.scan_recipe(plan, recipe_with_temp, reading_columns=("V",))
+
+    # Vary external is rejected
+    recipe_with_vary = assemble_recipe(
+        *(MeasureModules.sweep_voltage_source(.2, .1, high=1, low=0,
+            sweepmode="manual", meter=m, compliance="1mA") for m in scan_hardware.sources),
+        MeasureModules.voltage_sense(high=1, low=0, meter=scan_hardware.sense, ac_dc="dc"),
+        MeasureModules.vary_temperature(start=300.0, stop=2.0),
+        options=RecipeOptions(source_wait=0),
+    )
+    with pytest.raises(ValueError, match="scan recipes require"):
+        flow.scan_recipe(plan, recipe_with_vary, reading_columns=("V", "T"))
+
+
 def test_read_window_on_timeout_stop_and_validation(flow, monkeypatch):
     import pyflexlab.measure_manager as module
 
