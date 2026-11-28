@@ -493,3 +493,56 @@ def test_explicit_non_visa_initialization_keeps_default_behavior(monkeypatch):
         offline.list_visa_resources()
     default = MeasureFlow("default")
     assert calls == [True] and default._rm is manager
+
+
+def test_read_window_on_timeout_stop_and_validation(flow, monkeypatch):
+    import pyflexlab.measure_manager as module
+
+    with pytest.raises(ValueError, match="on_timeout"):
+        ReadWindow(until_stable=True, timeout_s=1.0, on_timeout="ignore")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="on_timeout"):
+        ReadWindow(samples=3, on_timeout="stop")
+
+    class Clock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(module, "time", clock)
+
+    noisy = iter([1.0, 2.0, 3.0, 4.0, 5.0])
+    with pytest.raises(TimeoutError):
+        list(MeasureManager.read_window(
+            lambda: next(noisy),
+            ReadWindow(until_stable=True, timeout_s=0.25, interval_s=0.1, consecutive=5, on_timeout="raise"),
+        ))
+
+    clock.now = 0.0
+    noisy_stop = iter([1.0, 2.0, 3.0, 4.0])
+    rows = list(MeasureManager.read_window(
+        lambda: next(noisy_stop),
+        ReadWindow(until_stable=True, timeout_s=0.25, interval_s=0.1, consecutive=5, on_timeout="stop"),
+    ))
+    assert [row[0] for row in rows] == [0, 1, 2]
+    assert [row[2] for row in rows] == [1.0, 2.0, 3.0]
+
+    # Verify pulse_records advances cleanly to the second pulse after on_timeout="stop"
+    clock.now = 0.0
+    pulse_readings = iter([1.0, 2.0, 3.0, 4.0, 4.0, 4.0])
+    steps = [PulseStep(1.0, 0.0), PulseStep(-1.0, 0.0)]
+    pulse_rows = list(flow.pulse_records(
+        steps,
+        apply=lambda s: None,
+        restore_read=lambda: None,
+        read=lambda: next(pulse_readings),
+        read_bias=0.05,
+        window=ReadWindow(until_stable=True, timeout_s=0.25, interval_s=0.1, consecutive=2, min_samples=2, on_timeout="stop"),
+    ))
+    assert [row[1] for row in pulse_rows] == [0, 0, 0, 1, 1, 1]
+    assert [row[9] for row in pulse_rows] == [1.0, 2.0, 3.0, 4.0, 4.0, 4.0]

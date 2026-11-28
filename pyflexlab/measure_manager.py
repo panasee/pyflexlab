@@ -71,6 +71,8 @@ class ReadWindow:
 
     Stability mode also requires timeout_s. interval_s is a delay between
     completed reads, not a promised sample period. Times come from the clock.
+    Set on_timeout="stop" in stability mode to log a warning and stop cleanly
+    instead of raising TimeoutError when the deadline expires.
     """
 
     samples: int | None = None  # Fixed number of readings
@@ -82,6 +84,7 @@ class ReadWindow:
     min_samples: int = 1  # Minimum total readings before declaring stability
     atol: float = 0.0  # Absolute tolerance in the measured quantity's units
     rtol: float = 0.01  # Relative tolerance against the previous reading
+    on_timeout: Literal["raise", "stop"] = "raise"  # Stability-window deadline policy
 
     def __post_init__(self):
         if sum((self.samples is not None, self.duration_s is not None, self.until_stable)) != 1:
@@ -98,6 +101,10 @@ class ReadWindow:
             logger.raise_error("stability windows require timeout_s", ValueError, include_traceback=False)
         if not self.until_stable and self.timeout_s is not None:
             logger.raise_error("timeout_s is only used for stability windows", ValueError, include_traceback=False)
+        if self.on_timeout not in ("raise", "stop"):
+            logger.raise_error("on_timeout must be 'raise' or 'stop'", ValueError, include_traceback=False)
+        if not self.until_stable and self.on_timeout != "raise":
+            logger.raise_error("on_timeout is only used for stability windows", ValueError, include_traceback=False)
         for name in ("samples", "consecutive", "min_samples"):
             value = getattr(self, name)  # Sample or comparison count being validated
             if value is not None and (not isinstance(value, int) or value < 1):
@@ -1037,7 +1044,8 @@ class MeasureManager(FileOrganizer):
         Time starts at the first iteration and is sampled after each read finishes.
         This generator does not set outputs, create files or calculate derived data.
         An in-flight duration-mode read may finish past the deadline. Stability mode
-        yields that final reading, then raises if its deadline has been exceeded.
+        yields that final reading, then raises or stops cleanly (when
+        window.on_timeout="stop") if its deadline has been exceeded.
         """
         read_start = time.monotonic()  # Start of this acquisition window
         criterion = StableReadings(window.atol, window.rtol)  # Fresh adjacent-reading comparison state
@@ -1047,6 +1055,9 @@ class MeasureManager(FileOrganizer):
             elapsed = time.monotonic() - read_start  # Time spent in this window so far
             if deadline is not None and elapsed >= deadline:
                 if window.until_stable:
+                    if window.on_timeout == "stop":
+                        logger.warning(f"reading did not settle within {deadline} seconds; stopping window after {sample_id} samples")
+                        break
                     logger.raise_error(f"reading did not settle within {deadline} seconds", TimeoutError, include_traceback=False)
                 break
             value = float(read())  # Current scalar measurement
@@ -1057,6 +1068,9 @@ class MeasureManager(FileOrganizer):
             sample_id += 1
             if window.until_stable:
                 if now - read_start >= window.timeout_s:
+                    if window.on_timeout == "stop":
+                        logger.warning(f"reading did not settle within {window.timeout_s} seconds; stopping window after {sample_id} samples")
+                        break
                     logger.raise_error("reading exceeded its stability deadline", TimeoutError, include_traceback=False)
                 passing = passing + 1 if criterion(value) else 0
                 if passing >= window.consecutive and sample_id >= window.min_samples:
