@@ -173,6 +173,61 @@ class SourceMeter(Meter):
     def compliance(self, fix_compliance: float):
         logger.warning("compliance.setter not implemented")
 
+    # Policy for nonzero outputs requested without a compliance. The defaults
+    # keep the legacy behaviour (the instrument keeps its previous compliance,
+    # now with a one-time warning). Override per instance when needed:
+    #   default_compliance: source type -> compliance used when none is given;
+    #       the compliance is the *other* quantity, e.g. {"curr": 10} means 10 V
+    #       when sourcing current, {"volt": 1e-6} means 1 uA when sourcing voltage
+    #   require_compliance: raise instead of falling back to the previous value
+    default_compliance: Optional[dict[str, float | str]] = None
+    require_compliance: bool = False
+
+    def _resolve_compliance(
+        self,
+        compliance: Optional[float | str],
+        value: float | str,
+        type_str: str,
+    ) -> Optional[float]:
+        """Return the compliance (SI) to apply, or None to keep the instrument's."""
+        if compliance is not None:
+            return convert_unit(compliance, "")[0]
+        if convert_unit(value, "")[0] == 0:
+            return None  # returning to zero must never be blocked
+        norm_type = type_str.replace("V", "volt").replace("I", "curr")
+        defaults = self.default_compliance or {}
+        alias = "I" if norm_type == "curr" else "V"
+        default = defaults.get(norm_type, defaults.get(alias))
+        if default is not None:
+            return convert_unit(default, "")[0]
+        if self.require_compliance:
+            raise ValueError(
+                f"{type(self).__name__}: compliance is required for nonzero {norm_type} output"
+            )
+        warned = self.__dict__.setdefault("_compliance_warned", set())
+        if norm_type not in warned:
+            warned.add(norm_type)
+            logger.warning(
+                "%s: %s output without compliance, the instrument keeps its previous compliance",
+                type(self).__name__,
+                norm_type,
+            )
+        return None
+
+    @staticmethod
+    def _ramp_steps(start: float, target: float, step: float) -> np.ndarray:
+        """Build ramp points from start to target with max step size `step`, never overshooting."""
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError("interval should be finite and nonzero")
+        span = abs(target - start)
+        ratio = span / step
+        # Stay strictly short of `target` by a relative-safe margin, then append `target`.
+        n_short = max(int(np.ceil(ratio - 1e-12 * max(1.0, ratio))), 1)
+        arr = start + np.sign(target - start) * step * np.arange(n_short)
+        lo, hi = (start, target) if start <= target else (target, start)
+        arr = np.clip(arr, lo, hi)
+        return np.append(arr, target)
+
     @abstractmethod
     def uni_output(
         self,
@@ -257,14 +312,12 @@ class SourceMeter(Meter):
             return
         if interval is None:
             if abs(curr_val - value) > 20:
-                arr = np.arange(curr_val, value, 0.2 * np.sign(value - curr_val))
-                arr = np.append(arr, value)
+                arr = self._ramp_steps(curr_val, value, 0.2)
             else:
                 arr = np.linspace(curr_val, value, 50)
-        elif isinstance(interval, (float, str)):
-            interval = convert_unit(interval, "")[0]
-            interval = abs(interval) * np.sign(value - curr_val)
-            arr = np.arange(curr_val, value+interval, interval)
+        elif isinstance(interval, (int, float, str)) and not isinstance(interval, bool):
+            step = abs(convert_unit(interval, "")[0])
+            arr = self._ramp_steps(curr_val, value, step)
         else:
             raise ValueError(
                 "interval should be a float or str or just left as default"
@@ -669,9 +722,9 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
             self.output_target = convert_unit(value, "A")[0]
             return self.get_output_status()[0]
         elif self.mea_mode == "delta":
+            compliance = self._resolve_compliance(compliance, value, type_str)
             self.meter.delta_high_source = value
             if compliance is not None:
-                compliance = convert_unit(compliance, "")[0]
                 self.meter.source_compliance = compliance
             self.meter.delta_arm()
             time.sleep(2)  # wait for the delta mode to be armed
@@ -693,19 +746,25 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         if current config is dc, then call setup to reset to ac default settings
         set config manually before calling this method if special params are needed
         """
-        if offset is not None:
-            offset = convert_unit(offset, "")[0]
-            self.meter.waveform_offset = offset
         assert type_str == "curr", (
             "6221 is a current source, so the output is always current"
         )
 
+        value = convert_unit(value, "")[0]
+        offset_val = convert_unit(offset, "")[0] if offset is not None else None
+        effective_val = value if value != 0 else (offset_val or 0)
+        compliance = self._resolve_compliance(compliance, effective_val, type_str)
+
         if self.info_dict["ac_dc"] == "dc":
             self.setup("source", "ac")
 
-        value = convert_unit(value, "")[0]
+        if offset_val is not None:
+            self.meter.waveform_offset = offset_val
+
         # create a shortcut for turning output to 0
         if value == 0:
+            if not self.info_dict["output_status"] and compliance is not None:
+                self.meter.source_compliance = compliance
             self.meter.waveform_amplitude = 0
             if not self.info_dict["output_status"]:
                 self.output_switch("on")
@@ -717,7 +776,6 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
 
         if not self.info_dict["output_status"]:
             if compliance is not None:
-                compliance = convert_unit(compliance, "")[0]
                 self.meter.source_compliance = compliance
             self.meter.waveform_amplitude = value_p2p
             self.output_switch("on")
@@ -747,8 +805,8 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
             self.output_switch("on")
             return
 
+        compliance = self._resolve_compliance(compliance, value, type_str)
         if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
             self.meter.source_compliance = compliance
         self.meter.source_current = value
         self.output_switch("on")
@@ -800,12 +858,17 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         External-trigger inactive_value is dimensionless (-1..1), not current.
         The source must be off; no implicit abort, reset or output toggling.
         """
+        bot_val = convert_unit(bot_value, "")[0]
+        top_val = convert_unit(top_value, "")[0]
+        resolved_compliance = self._resolve_compliance(
+            compliance, max(abs(bot_val), abs(top_val)), "curr"
+        )
         self.meter.configure_waveform_pulse(
-            bot_value=convert_unit(bot_value, "")[0],
-            top_value=convert_unit(top_value, "")[0],
+            bot_value=bot_val,
+            top_value=top_val,
             pulse_width=convert_unit(pulse_width, "s")[0],
             pulse_count=pulse_count, freq=convert_unit(freq, "Hz")[0],
-            compliance=None if compliance is None else convert_unit(compliance, "")[0],
+            compliance=resolved_compliance,
             ranging=ranging,
             source_range=None if source_range is None else convert_unit(source_range, "")[0],
             external_trigger=external_trigger, trigger_line=trigger_line,
@@ -2091,8 +2154,7 @@ class Wrapper6430(DCSourceMeter):
         value = convert_unit(value, "")[0]
         if fix_range is not None:
             fix_range = convert_unit(fix_range, "")[0]
-        if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
+        compliance = self._resolve_compliance(compliance, value, type_str)
         # add shortcut for zero output (no need to care about output type, just set current output to 0)
         if value == 0:
             if self.info_dict["output_type"] == "curr":
@@ -2387,8 +2449,7 @@ class WrapperB2902Bchannel(DCSourceMeter):
         value = convert_unit(value, "")[0]
         if fix_range is not None:
             fix_range = convert_unit(fix_range, "")[0]
-        if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
+        compliance = self._resolve_compliance(compliance, value, type_str)
         # add shortcut for zero output (no need to care about output type, just set current output to 0)
         if value == 0:
             if self.info_dict["output_type"] == "curr":
@@ -2679,8 +2740,7 @@ class Wrapper2400(DCSourceMeter):
         value = convert_unit(value, "")[0]
         if fix_range is not None:
             fix_range = convert_unit(fix_range, "")[0]
-        if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
+        compliance = self._resolve_compliance(compliance, value, type_str)
         # add shortcut for zero output (no need to care about output type, just set current output to 0)
         if value == 0:
             if self.info_dict["output_type"] == "curr":
@@ -2978,8 +3038,7 @@ class Wrapper2450(DCSourceMeter):
         value = convert_unit(value, "")[0]
         if fix_range is not None:
             fix_range = convert_unit(fix_range, "")[0]
-        if compliance is not None:
-            compliance = convert_unit(compliance, "")[0]
+        compliance = self._resolve_compliance(compliance, value, type_str)
         # close and reopen the source meter to avoid error when switching source type
         if self.info_dict["output_type"] != type_str:
             self.output_switch("off")
