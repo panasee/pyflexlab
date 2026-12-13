@@ -1522,7 +1522,9 @@ class MeasureManager(FileOrganizer):
                     function="source", mea_mode=special_mea
                 )  # here assume only one 6221
             else:
-                wrapper_lst[idx].setup(function="source", source_type=mod_i)
+                meter = wrapper_lst[idx]
+                mode = {"ac_dc": src_mod[mod_i]["ac_dc"]} if isinstance(meter, SimMeter) else {}
+                meter.setup(function="source", source_type=mod_i, **mode)
 
             if src_mod[mod_i]["sweep_fix"] == "fixed":
                 if ramp_intervals is not None:
@@ -1593,7 +1595,9 @@ class MeasureManager(FileOrganizer):
                 )
             else:
                 sense_type = sense_mod["type"].replace("I", "curr").replace("V", "volt")
-                wrapper_lst[idx + len(src_lst)].setup(function="sense", sense_type=sense_type)
+                meter = wrapper_lst[idx + len(src_lst)]
+                mode = {"ac_dc": sense_mod["ac_dc"]} if isinstance(meter, SimMeter) else {}
+                meter.setup(function="sense", sense_type=sense_type, **mode)
 
             rec_lst.append(
                 self.sense_apply(sense_mod["type"], wrapper_lst[idx + len(src_lst)])

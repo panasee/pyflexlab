@@ -11,23 +11,36 @@ logger = get_logger(__name__)
 
 
 class SimMeter(ACSourceMeter, DCSourceMeter):
-    def __init__(self, *args, **kwargs):
-        self.meter = None
-        self.info_dict = {
-            "output_status": False,
-            "ac_dc": "dc",
-            "output": {
-                "voltage": 120,
-                "current": 0,
-                "frequency": None,
-                "offset": None
-            },
-        }
-        self.output_target = 0
+    """Offline source and reader. A model returns a DC scalar or AC (X, Y).
+
+    For example, reader.set_sense_model(lambda: source.get_output_status()[0] / 1e6)
+    simulates a 1 MOhm load. Noise is Gaussian in SI units, independent per
+    component. With no noise_std, random readings use unit noise and models
+    are noiseless. A seed selects a private reproducible random stream.
+    """
+
+    def __init__(self, *args, seed=None, sense_model=None, noise_std=None, **kwargs):
+        super().__init__()
         self.safe_step = {"curr": 2e-3, "volt": 1e-1}
-        self._source_range = 1
-        self.sense_range = {"curr": 1, "volt": 1}
-        self.comp = 1
+        self._rng = np.random.default_rng(seed) if seed is not None else np.random
+        if noise_std is not None and (not np.isfinite(noise_std) or noise_std < 0):
+            raise ValueError("noise_std must be finite and nonnegative")
+        self.noise_std = noise_std
+        self.set_sense_model(sense_model)
+        self._reset()
+
+    def _reset(self):
+        self.output_target = 0.0
+        self._source_range = 1.0
+        self.sense_range = {"curr": 1.0, "volt": 1.0}
+        self.comp = 1.0
+        self.harmonics = 1
+        self.info_dict = {
+            "output_status": False, "ac_dc": "dc", "sense_ac_dc": "dc",
+            "output_type": "curr", "sense_type": None,
+            "output": {"voltage": 0.0, "current": 0.0, "frequency": None, "offset": None},
+        }
+        self.info_sync()
 
     @property
     def sense_range_curr(self):
@@ -36,7 +49,7 @@ class SimMeter(ACSourceMeter, DCSourceMeter):
     @sense_range_curr.setter
     def sense_range_curr(self, value: float):
         self.sense_range["curr"] = value
-        
+
     @property
     def sense_range_volt(self):
         return self.sense_range["volt"]
@@ -51,125 +64,165 @@ class SimMeter(ACSourceMeter, DCSourceMeter):
 
     @source_range.setter
     def source_range(self, value: float):
-        self._source_range = value
+        self._source_range = abs(value)
+
+    @property
+    def compliance(self):
+        return self.comp
+
+    @compliance.setter
+    def compliance(self, value):
+        self.comp = abs(self._number(value))
+
+    @staticmethod
+    def _number(value):
+        number = float(convert_unit(value, "")[0])
+        if not np.isfinite(number):
+            raise ValueError("simulated instrument settings must be finite")
+        return number
+
+    @staticmethod
+    def _quantity(value):
+        value = {"V": "volt", "I": "curr"}.get(value, value)
+        if value not in ("volt", "curr"):
+            raise ValueError(f"Invalid quantity: {value}")
+        return value
 
     def info_sync(self):
-        pass
+        self.info_dict.update(compliance=self.comp, source_range=self.source_range,
+                              actual_output=self.get_output_status()[0])
 
     def reference_set(self, harmonic: int) -> None:
         self.harmonics = harmonic
 
-    def setup(self, 
-              ac_dc: Literal["ac", "dc"] | None = None, 
-              *args, 
-              reset: bool = False,
-              **kwargs):
-        if reset is True and ac_dc is None:
-            ac_dc = "dc"
+    def setup(self, *args, ac_dc=None, function=None, source_type=None,
+              sense_type=None, reset=False, **kwargs):
+        # Accept both the legacy setup("ac") and Meter.setup("sense", ...).
+        if args:
+            if args[0] in ("source", "sense") and function is None:
+                function = args[0]
+            elif args[0] in ("ac", "dc", None) and ac_dc is None:
+                ac_dc = args[0]
+            else:
+                raise ValueError(f"Invalid or duplicate setup argument: {args[0]}")
+        if function not in (None, "source", "sense") or ac_dc not in (None, "ac", "dc"):
+            raise ValueError(f"Invalid function or mode: {function}, {ac_dc}")
+        if reset:
+            self._reset()
+        if source_type is not None:
+            self.info_dict["output_type"] = self._quantity(source_type)
+        if sense_type is not None:
+            self.info_dict["sense_type"] = self._quantity(sense_type)
         if ac_dc is not None:
-            self.info_dict["ac_dc"] = ac_dc
+            if function != "sense":
+                self.info_dict["ac_dc"] = ac_dc
+            if function != "source":
+                self.info_dict["sense_ac_dc"] = ac_dc
 
-    def output_switch(self, switch: bool | Literal["on", "off", "ON", "OFF"]):
-        switch = SWITCH_DICT.get(switch, False) if isinstance(switch, str) else switch
-        if self.info_dict.get("output_status") == switch:
-            logger.info(f"Output status is already {switch}")
-            return
-        if switch == "on" or switch == "ON" or switch == True:
-            logger.info("start output")
-            self.info_dict["output_status"] = True
-        elif switch == "off" or switch == "OFF" or switch == False:
-            logger.info("stop output")
-            self.info_dict["output_status"] = False
-        else:
+    def output_switch(self, switch):
+        if isinstance(switch, str):
+            switch = SWITCH_DICT.get(switch)
+        if not isinstance(switch, bool):
             raise ValueError(f"Invalid switch value: {switch}")
+        self.info_dict["output_status"] = switch
+        self.info_sync()
 
-    def get_output_status(self) -> tuple[float, float, float] | tuple[float, float]:
-        return (self.output_target, self.output_target, self.output_target)
+    def get_output_status(self):
+        actual = self.output_target if self.info_dict["output_status"] else 0.0
+        return actual, self.output_target, self.source_range
 
-    def sense(self, type_str: Literal["curr"] | Literal["volt"]) -> float:
-        if self.info_dict["ac_dc"] == "dc":
-            return np.clip(np.random.randn(),-self.comp, self.comp)
+    def set_sense_model(self, model):
+        """Set a zero-argument callable. Pass None to restore random readings."""
+        if model is not None and not callable(model):
+            raise TypeError("sense_model must be callable or None")
+        self._sense_model = model
+
+    def sense(self, type_str):
+        self._quantity(type_str)
+        ac = self.info_dict["sense_ac_dc"] == "ac"
+        std = self.noise_std
+        if self._sense_model is None:
+            reading = np.zeros(2) if ac else 0.0
+            if std is None:
+                std = 1.0
         else:
-            x = np.random.randn()
-            y = np.random.randn()
-            return x, y, np.sqrt(x**2 + y**2), np.arctan(np.divide(y, x)) * 180 / np.pi
+            try:
+                reading = self._sense_model()
+            except StopIteration as exc:
+                raise RuntimeError("SimMeter sense model exhausted") from exc
+            if reading is None:
+                raise ValueError("sense_model returned None")
+            reading = np.asarray(reading, dtype=float)
+            if reading.shape != ((2,) if ac else ()):
+                raise ValueError("sense_model must return a DC scalar or AC (X, Y)")
+        if std:
+            reading = reading + self._rng.normal(0, std, size=2 if ac else None)
+        if not ac:
+            if self._sense_model is None:
+                reading = np.clip(reading, -self.comp, self.comp)
+            return float(reading)
+        x, y = reading
+        return x, y, np.hypot(x, y), np.degrees(np.arctan2(y, x))
 
-    def uni_output(
-        self,
-        value: float | str,
-        *,
-        freq: float | str | None = None,
-        offset: float | str | None = None,
-        compliance: float | str | None = None,
-        fix_range: float | str | None = None,
-        type_str: Literal["curr"] | Literal["volt"],
-        alter_range: bool = False,
-    ) -> float:
-        self.comp = abs(convert_unit(compliance,"")[0])
-        value = convert_unit(value, "")[0]
-        if offset is None:
-            if freq is not None and self.info_dict["ac_dc"] == "dc":
-                raise ValueError("freq should be None for dc output")
-            elif freq is None and self.info_dict["ac_dc"] == "ac":
-                raise ValueError("freq should not be None for ac output")
-            if type_str == "curr":
-                self.info_dict["output"]["current"] = value
-                self.info_dict["output"]["frequency"] = freq
-                self.output_target = value
-            elif type_str == "volt":
-                self.info_dict["output"]["voltage"] = value
-                self.info_dict["output"]["frequency"] = freq
-                self.output_target = value
-            else:
-                raise ValueError(f"Invalid type_str: {type_str}")
-            return value
-        else:
-            offset = convert_unit(offset, "")[0]
-            logger.validate(freq is not None, "offset is for biased ac signal, freq must be provided")
-            if type_str == "curr":
-                self.info_dict["output"]["current"] = value
-                self.info_dict["output"]["frequency"] = freq
-                self.info_dict["output"]["offset"] = offset
-                self.output_target = value
-            elif type_str == "volt":
-                self.info_dict["output"]["voltage"] = value
-                self.info_dict["output"]["frequency"] = freq
-                self.info_dict["output"]["offset"] = offset
-                self.output_target = value
-            else:
-                raise ValueError(f"Invalid type_str: {type_str}")
-            return (value, offset)
+    def uni_output(self, value, *, freq=None, offset=None, compliance=None,
+                   fix_range=None, type_str, alter_range=False):
+        if (freq is not None) != (self.info_dict["ac_dc"] == "ac"):
+            raise ValueError("freq must be provided for AC output and omitted for DC output")
+        if offset is not None and freq is None:
+            raise ValueError("offset requires an AC frequency")
+        return self._write_output(value, type_str, freq, offset, compliance, fix_range, alter_range)
 
-    def rms_output(
-        self,
-        value: float | str,
-        *,
-        freq: float | str | None = None,
-        compliance: float | str | None = None,
-        fix_range: float | str | None = None,
-        type_str: Literal["curr"] | Literal["volt"],
-    ) -> float:
-        pass
+    def _write_output(self, value, type_str, freq, offset, compliance, fix_range, alter_range):
+        quantity = self._quantity(type_str)
+        value = self._number(value)
+        if freq is not None:
+            freq = self._number(freq)
+            if freq <= 0:
+                raise ValueError("frequency must be positive")
+        if offset is not None:
+            offset = self._number(offset)
+        span = abs(value) + abs(offset or 0)
+        new_range = self.source_range
+        if fix_range is not None:
+            new_range = abs(self._number(fix_range))
+            if not new_range or span > new_range:
+                raise ValueError("output exceeds fixed range or range is zero")
+        elif alter_range or span > new_range:
+            new_range = span or new_range
+        limit = self._resolve_compliance(compliance, span, quantity)
+        if limit is not None:
+            self.compliance = limit
+        self.source_range = new_range
+        self.output_target = value
+        self.info_dict["ac_dc"] = "ac" if freq is not None else "dc"
+        self.info_dict["output_type"] = quantity
+        self.info_dict["output"].update(
+            current=value if quantity == "curr" else 0.0,
+            voltage=value if quantity == "volt" else 0.0,
+            frequency=freq, offset=offset,
+        )
+        self.output_switch(True)
+        return value if offset is None else (value, offset)
 
-    def dc_output(
-        self,
-        value: float | str,
-        *,
-        type_str: Literal["curr"] | Literal["volt"],
-    ) -> float:
-        pass
+    def rms_output(self, value, *, freq=None, compliance=None, fix_range=None, type_str):
+        if freq is None:
+            raise ValueError("freq must be provided for AC output")
+        return self._write_output(value, type_str, freq, None, compliance, fix_range, False)
+
+    def dc_output(self, value, *, type_str, compliance=None, fix_range=None):
+        return self._write_output(value, type_str, None, None, compliance, fix_range, False)
 
     def shutdown(self):
-        pass
-
-
-class SimMagnet(Magnet):
-    def __init__(self, *args, **kwargs):
-        pass
+        self.output_switch(False)
 
 
 class SimITC(ITC):
-    def __init__(self, *args, **kwargs):
+    """Use instant=True for synchronous, zero-delay temperature steps."""
+
+    def __init__(self, *args, instant=False, **kwargs):
+        self.instant = instant
+        self._pid = [1, 1, 1]
+        self.ramp_rate = None
         self.temp = 300
         self.cache = CacheArray(10)
         self.temp_set = 300
@@ -204,11 +257,26 @@ class SimITC(ITC):
     @temperature_set.setter
     def temperature_set(self, temp: float):
         self.temp_set = temp
-        self.begin_vary()
+        if self.instant:
+            self.temp = temp
+        else:
+            self.begin_vary()
+
+    def wait_for_temperature(self, temp, **kwargs):
+        if self.instant and self.temp == temp:
+            return
+        return super().wait_for_temperature(temp, **kwargs)
+
+    @property
+    def status(self):
+        if self.instant:
+            return "HOLD"
+        status = self.cache.get_status()
+        return "HOLD" if status and status["if_stable"] else "VARYING"
 
     @property
     def pid(self):
-        return self.pid
+        return self._pid
 
     def set_pid(self, pid_dict):
         self.pid[0] = pid_dict.get("p", 1)
@@ -216,7 +284,7 @@ class SimITC(ITC):
         self.pid[2] = pid_dict.get("d", 1)
 
     def set_temperature_ramp_rate(self, ramp_rate: float) -> None:
-        print(f"Set temperature ramp rate to {ramp_rate} K/min")
+        self.ramp_rate = ramp_rate
 
     def correction_ramping(
         self,
@@ -230,7 +298,10 @@ class SimITC(ITC):
 
 
 class SimMag(Magnet):
-    def __init__(self, *args, **kwargs):
+    """Use instant=True for synchronous, zero-delay field steps."""
+
+    def __init__(self, *args, instant=False, **kwargs):
+        self.instant = instant
         self.f = 0
         self.f_set = 0
         self.cache = CacheArray(30)
@@ -270,6 +341,8 @@ class SimMag(Magnet):
     @property
     def status(self) -> Literal["TO SET", "HOLD"]:
         """return the varying status of the ITC"""
+        if self.instant:
+            return "HOLD" if self.f == self.f_set else "TO SET"
         status_return = self.cache.get_status()
         if status_return is None:
             return "TO SET"
@@ -303,7 +376,7 @@ class SimMag(Magnet):
             tolerance (float): the tolerance of the field (T)
         """
         field = convert_unit(field, "T")[0]
-        if abs(self.field - field) < tolerance:
+        if not self.instant and abs(self.field - field) < tolerance:
             return
         if isinstance(rate, (float, int)):
             assert rate <= 0.2, "The rate is too high, the maximum rate is 0.2 T/min"
@@ -313,6 +386,9 @@ class SimMag(Magnet):
             )
         ini_field = self.field
         self.field_set = field
+        if self.instant:
+            self.f = field
+            return
         self.begin_vary()
 
         if wait:
@@ -328,5 +404,6 @@ class SimMag(Magnet):
                 time.sleep(1)
             logger.info("ramping finished")
 
+SimMagnet = SimMag
 FakeITC = SimITC
 FakeMag = SimMag

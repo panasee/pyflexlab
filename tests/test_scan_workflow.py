@@ -188,7 +188,7 @@ def test_real_runner_records_scan_and_flushes_grid(flow, tmp_path, scan_hardware
     np.testing.assert_allclose(frame.V_read, plan.points.x + 10 * plan.points.y)
     assert scan_hardware.events == ["source0", "source1", "wait", "read"] * len(frame)
     for index, meter in enumerate(scan_hardware.sources):
-        meter.setup.assert_called_once_with(function="source", source_type="V")
+        meter.setup.assert_called_once_with(function="source", source_type="V", ac_dc="dc")
         meter.ramp_output.assert_called_once()
         np.testing.assert_allclose([call.args[0] for call in meter.uni_output.call_args_list],
                                    plan.sweep_tables[index])
