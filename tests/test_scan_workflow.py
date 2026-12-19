@@ -3,14 +3,15 @@ from dataclasses import asdict
 from inspect import GEN_CLOSED, getgeneratorstate
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from pyomnix import DataManipulator
-from pyflexlab.equip_wrapper.simulated import SimMeter
+from pyflexlab.equip_wrapper import ACSourceMeter
+from pyflexlab.equip_wrapper.simulated import SimITC, SimMag, SimMeter
 from pyflexlab.file_organizer import FileOrganizer
 from pyflexlab.measure_manager import MeasureManager, ReadWindow
 from pyflexlab.measure_flow import MeasureFlow, MeasurementRecipe, RecordSource, PulseStep, PULSE_COLUMNS
@@ -18,7 +19,7 @@ from pyflexlab.recipe_builders import MeasureModules, RecipeOptions, assemble_re
 
 
 @pytest.fixture
-def flow():
+def flow(instant_meter_io):
     # Offline runner; individual fixtures supply project paths and instruments.
     instance = object.__new__(MeasureFlow)
     instance._csv_fast_writer = None
@@ -235,9 +236,7 @@ def test_scan_recipe_preserves_order_hooks_and_can_run_again(flow, scan_hardware
 def test_scan_recipe_flattens_multiple_and_ac_senses(flow, scan_hardware):
     plan = MeasureManager.create_scan_plan([.1], [.2], mode="forward")
     recipe = scan_hardware.recipe
-    ac_meter = SimMeter()
-    ac_meter.setup = Mock()
-    ac_meter.sense = Mock(return_value=(1., 2., 3., 4.))
+    ac_meter = SimMeter(sense_model=lambda: (-3., 4.))
     recipe.measure_mods += ("V_sense_ac",)
     recipe.args += ("lockin", 1, 0)
     recipe.wrapper_lst.append(ac_meter)
@@ -245,7 +244,7 @@ def test_scan_recipe_flattens_multiple_and_ac_senses(flow, scan_hardware):
     result = flow.run_recipe(flow.scan_recipe(plan, recipe, reading_columns=columns))
     frame = pd.read_csv(result["file_path"])
     assert tuple(frame.columns) == (*plan.columns, "elapsed_s", *columns)
-    np.testing.assert_allclose(frame[list(columns)], [[2.1, 1., 2., 3., 4.]])
+    np.testing.assert_allclose(frame[list(columns)], [[2.1, -3., 4., 5., 126.86989765]])
 
 
 @pytest.mark.parametrize("columns", [(), ("a", "b"), ("point_id",)])
@@ -502,25 +501,19 @@ def test_scan_recipe_supports_fixed_sources_and_fixed_externals(flow, tmp_path, 
     flow._out_database_dir_proj = tmp_path
     monkeypatch.setattr(flow, "add_measurement", lambda *a: None)
 
-    itc = SimpleNamespace(
-        ramp_to_temperature=Mock(),
-        temperature=295.0,
-    )
+    itc = SimITC(instant=True)
+    itc.ramp_to_temperature = Mock(wraps=itc.ramp_to_temperature)
     flow.instrs = {"itc": itc}
 
     ds_meter = SimMeter()
     tg_meter = SimMeter()
     bg_meter = SimMeter()
-    state = {"ds": 0.0, "tg": 0.0, "bg": 0.0}
+    ds_meter.set_sense_model(lambda: ds_meter.get_output_status()[0] * 1e-6)
+    tg_meter.set_sense_model(lambda: tg_meter.get_output_status()[0] * 1e-10)
+    bg_meter.set_sense_model(lambda: bg_meter.get_output_status()[0] * 1e-10)
+    ds_meter.output_switch = Mock(wraps=ds_meter.output_switch)
 
-    for key, meter in (("ds", ds_meter), ("tg", tg_meter), ("bg", bg_meter)):
-        meter.setup = Mock()
-        meter.output_switch = Mock()
-        meter.ramp_output = Mock()
-        meter.uni_output = Mock(side_effect=lambda v, *, key=key, **kw: state.__setitem__(key, v) or v)
-        meter.sense = Mock(side_effect=lambda type_str, *, key=key: state[key] * 1e-6 if key == "ds" else state[key] * 1e-10)
-
-    plan = MeasureManager.create_scan_plan([0.0, 0.1], [0.0], mode="roundtrip", source_names=("V_top", "V_bottom"))
+    plan = MeasureManager.create_scan_plan([0.0, 0.1], [-0.2], mode="roundtrip", source_names=("V_top", "V_bottom"))
     fixed_mod = MeasureModules.fixed_voltage_source(-0.7, high=15, low=16, meter=ds_meter, compliance="2uA")
     sweep_tg = MeasureModules.sweep_voltage_source(0.5, 0.1, high=18, low=0, sweepmode="manual", meter=tg_meter, compliance="4nA")
     sweep_bg = MeasureModules.sweep_voltage_source(0.5, 0.1, high=12, low=0, sweepmode="manual", meter=bg_meter, compliance="4nA")
@@ -547,9 +540,13 @@ def test_scan_recipe_supports_fixed_sources_and_fixed_externals(flow, tmp_path, 
     np.testing.assert_allclose(frame["V_top"], plan.points["V_top"])
     np.testing.assert_allclose(frame["V_bottom"], plan.points["V_bottom"])
     np.testing.assert_allclose(frame["V_ds_set"], -0.7)
+    np.testing.assert_allclose(frame["I_ds"], -0.7e-6)
+    np.testing.assert_allclose(frame["I_tg"], frame["V_top"] * 1e-10)
+    np.testing.assert_allclose(frame["I_bg"], frame["V_bottom"] * 1e-10)
     np.testing.assert_allclose(frame["T"], 295.0)
     itc.ramp_to_temperature.assert_called_once_with(295.0, wait=True)
-    ds_meter.output_switch.assert_called_once_with("off")
+    assert ds_meter.output_switch.call_args_list.count(call("off")) == 1
+    assert ds_meter.get_output_status()[:2] == pytest.approx((0, -0.7))
 
 
 def test_scan_recipe_rejects_invalid_fixed_columns_and_nonfixed_externals(flow, scan_hardware):
@@ -646,3 +643,342 @@ def test_read_window_on_timeout_stop_and_validation(flow, monkeypatch):
     ))
     assert [row[1] for row in pulse_rows] == [0, 0, 0, 1, 1, 1]
     assert [row[9] for row in pulse_rows] == [1.0, 2.0, 3.0, 4.0, 4.0, 4.0]
+
+
+@pytest.mark.parametrize("step", [0, float("nan"), float("inf")])
+def test_sweep_rejects_invalid_step_before_expansion(step):
+    with pytest.raises(ValueError, match="step"):
+        MeasureManager.resolve_sweep_values(sweepmode="0-max", max_value=1, step_value=step)
+
+
+@pytest.mark.parametrize("low,high", [(0, float("inf")), (float("nan"), 1)])
+def test_sweep_rejects_nonfinite_bounds_before_expansion(monkeypatch, low, high):
+    expand = Mock(side_effect=AssertionError("expanded invalid sweep"))
+    monkeypatch.setattr(MeasureManager, "sweep_values", expand)
+    with pytest.raises(ValueError, match="finite"):
+        MeasureManager.resolve_sweep_values(sweepmode="min-max", min_value=low, max_value=high, step_value=.1)
+    expand.assert_not_called()
+
+
+def test_nested_angle_with_ac_inner_and_unrecorded_return_steps(flow, scan_hardware):
+    meter = SimMeter()
+    meter.uni_output = Mock(wraps=meter.uni_output)
+    sense = SimMeter(sense_model=lambda: meter.get_output_status()[0] * 2)
+    rotator = SimpleNamespace(ramp_angle=Mock(), curr_angle=Mock(side_effect=[.01, .02, 5.01, 5.02]))
+    flow.instrs = {"rotator": rotator}
+    base = assemble_recipe(
+        MeasureModules.sweep_voltage_source(.2, .2, high=1, low=0, meter=meter,
+                                            freq=17, compliance="1mA", sweepmode="0-max"),
+        MeasureModules.voltage_sense(high=1, low=0, meter=sense, ac_dc="dc"),
+        MeasureModules.sweep_angle(start=0, stop=5, step=5, sweepmode="min-max"),
+        options=RecipeOptions(source_wait=0),
+    )
+    recipe = flow.nested_sweep_recipe(base, outer_column="angle", outer_readback_column="actual",
+                                     inner_column="Vac", reading_columns=("V",))
+    df = pd.read_csv(flow.run_recipe(recipe)["file_path"])
+    assert [c.args[0] for c in rotator.ramp_angle.call_args_list] == [0, 5]
+    assert list(df["actual"]) == [.01, .02, 5.01, 5.02]
+    assert list(df["Vac"]) == [0., .2, 0., .2]
+    np.testing.assert_allclose(df["V"], [0., .4, 0., .4])
+    assert [c.args[0] for c in meter.uni_output.call_args_list] == [0., .2, .1, 0., .2]
+    for c in meter.uni_output.call_args_list:
+        assert c.kwargs == {"type_str": "volt", "freq": 17, "compliance": .001}
+
+
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("table", [[], [0, float("nan")], [float("inf")]])
+def test_nested_invalid_outer_table_before_io(flow, scan_hardware, external, table):
+    hw = scan_hardware
+    if external:
+        recipe = assemble_recipe(
+            MeasureModules.sweep_voltage_source(.1, .1, high=1, low=0, meter=hw.sources[0],
+                                                compliance="1mA", sweepmode="0-max"),
+            MeasureModules.voltage_sense(high=1, low=0, meter=hw.sense, ac_dc="dc"),
+            MeasureModules.sweep_temperature(start=1, stop=2, step=1, sweepmode="manual"),
+            options=RecipeOptions(sweep_tables=[table]),
+        )
+    else:
+        recipe = hw.recipe
+        recipe.measure_kwargs["sweep_tables"] = [table, [0]]
+    with pytest.raises(ValueError, match="nonempty|finite"):
+        flow.nested_sweep_recipe(recipe, outer_column="outer", inner_column="inner", reading_columns=("V",))
+    for meter in hw.sources:
+        meter.setup.assert_not_called()
+        meter.uni_output.assert_not_called()
+
+
+def test_nested_incompatible_inner_before_io(flow, scan_hardware):
+    hw = scan_hardware
+    hw.recipe.wrapper_lst[1] = Mock(spec=ACSourceMeter)
+    hw.recipe.measure_kwargs["sweep_tables"] = [[0], [0]]
+    with pytest.raises(ValueError, match="does not support dc"):
+        flow.nested_sweep_recipe(hw.recipe, outer_column="outer", inner_column="inner", reading_columns=("V",))
+    hw.sources[0].setup.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("status"), (float("nan"), 0, 0)])
+def test_nested_status_failure_never_writes_inner(flow, scan_hardware, failure):
+    hw = scan_hardware
+    hw.recipe.measure_kwargs["sweep_tables"] = [[0], [.2]]
+    inner = hw.sources[1]
+    inner.get_output_status = Mock(side_effect=[failure])
+    recipe = flow.nested_sweep_recipe(hw.recipe, outer_column="outer", inner_column="inner", reading_columns=("V",))
+    with pytest.raises(TimeoutError if isinstance(failure, TimeoutError) else ValueError):
+        flow.run_recipe(recipe)
+    inner.uni_output.assert_not_called()
+    inner.output_switch.assert_called_once_with("off")
+    assert flow._csv_fast_writer is None
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt(), RuntimeError("read failed")])
+def test_nested_failed_read_preserves_rows_and_closes(flow, scan_hardware, tmp_path, failure):
+    hw = scan_hardware
+    hw.recipe.measure_kwargs["sweep_tables"] = [[.1, .2], [.3]]
+    hw.sense.sense.side_effect = [1., failure]
+    recipe = flow.nested_sweep_recipe(hw.recipe, outer_source_index=1, outer_column="outer",
+                                     inner_column="inner", reading_columns=("V",))
+    with pytest.raises(type(failure)):
+        flow.run_recipe(recipe)
+    df = pd.read_csv(next(tmp_path.rglob("*.csv")))
+    assert df[["outer", "inner", "V"]].values.tolist() == [[.3, .1, 1.]]
+    for meter in hw.sources:
+        meter.output_switch.assert_called_once_with("off")
+    assert flow._csv_fast_writer is None
+
+
+@pytest.mark.parametrize("intervals", [[.05], (.05,)])
+def test_nested_sweep_gate_outer_with_discrete_ds_and_fixed_second_gate(flow, tmp_path, monkeypatch, intervals):
+    template = Path(__file__).resolve().parents[1] / "pyflexlab/templates/measure_types.json"
+    monkeypatch.setattr(FileOrganizer, "measure_types_json", json.loads(template.read_text()))
+    flow._out_database_dir_proj = tmp_path
+    monkeypatch.setattr(flow, "add_measurement", lambda *a: None)
+
+    bg, ds, tg = SimMeter(), SimMeter(), SimMeter()
+    bg.uni_output = Mock(wraps=bg.uni_output)
+    ds.uni_output = Mock(wraps=ds.uni_output)
+    tg.ramp_output = Mock(wraps=tg.ramp_output)
+    ds.set_sense_model(lambda: (ds.get_output_status()[0] * 2 + bg.get_output_status()[0] * .5) * 1e-6)
+    bg.set_sense_model(lambda: bg.get_output_status()[0] * 1e-10)
+    tg.set_sense_model(lambda: tg.get_output_status()[0] * 2e-10)
+    flow.instrs = {"itc": SimITC(instant=True)}
+
+    outer_vals = [-1.0, 0.0, 1.0]
+    inner_vals = [-0.1, 0.0, 0.1]
+    base = assemble_recipe(
+        MeasureModules.sweep_voltage_source(1.0, 1.0, high=0, low=0, sweepmode="manual", meter=bg, compliance="4nA"),
+        MeasureModules.sweep_voltage_source(0.1, 0.1, high=0, low=0, sweepmode="manual", meter=ds, compliance="10uA"),
+        MeasureModules.fixed_voltage_source(0.5, high=0, low=0, meter=tg, compliance="4nA"),
+        MeasureModules.current_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        MeasureModules.current_sense(high=0, low=0, meter=bg, ac_dc="dc"),
+        MeasureModules.current_sense(high=0, low=0, meter=tg, ac_dc="dc"),
+        MeasureModules.fixed_temperature(295.0),
+        options=RecipeOptions(
+            source_wait=0,
+            sweep_tables=[outer_vals, inner_vals],
+            ramp_intervals=intervals,
+            allow_large_jump=True,
+            appendix_str="nested-gate",
+        ),
+        shutdown=(ds, bg, tg),
+    )
+
+    nested = flow.nested_sweep_recipe(
+        base,
+        outer_column="V_bgate_set",
+        inner_column="V_ds_set",
+        fixed_source_columns=("V_tgate_set",),
+        reading_columns=("I_ds", "I_bgate", "I_tgate", "T"),
+    )
+    mea = flow.run_recipe(nested)
+    df = pd.read_csv(mea["file_path"])
+
+    assert list(df.columns) == [
+        "point_id", "outer_idx", "inner_idx", "elapsed_s",
+        "V_bgate_set", "V_ds_set", "V_tgate_set", "I_ds", "I_bgate", "I_tgate", "T",
+    ]
+    assert len(df) == 9
+    assert list(df["outer_idx"]) == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+    assert list(df["inner_idx"]) == [0, 1, 2, 0, 1, 2, 0, 1, 2]
+    # Initial manual ramp precedes one write per outer step.
+    gate_calls = [c.args[0] for c in bg.uni_output.call_args_list]
+    np.testing.assert_allclose(gate_calls, [*np.linspace(0, -1, 11), *outer_vals])
+    assert [c.args[1] for c in tg.ramp_output.call_args_list] == [.5]
+    ds_calls = [c.args[0] for c in ds.uni_output.call_args_list]
+    # Smooth return from +0.1 to -0.1 (|delta| = 0.2 > safe_step = 0.1) adds 1 midpoint step (0.0) between outer rows
+    assert ds_calls == [-0.1, 0.0, 0.1, 0.0, -0.1, 0.0, 0.1, 0.0, -0.1, 0.0, 0.1]
+    np.testing.assert_allclose(df["I_ds"], (df["V_ds_set"] * 2 + df["V_bgate_set"] * .5) * 1e-6)
+    np.testing.assert_allclose(df["I_bgate"], df["V_bgate_set"] * 1e-10)
+    np.testing.assert_allclose(df["I_tgate"], 1e-10)
+    np.testing.assert_allclose(df["T"], 295.)
+    assert all(not m.info()["output_status"] for m in (bg, ds, tg))
+
+    # Recipe is re-runnable without losing sweep_tables
+    mea2 = flow.run_recipe(nested)
+    assert len(pd.read_csv(mea2["file_path"])) == 9
+    assert list(intervals) == [.05]
+    assert [call.kwargs["interval"] for call in tg.ramp_output.call_args_list] == [.05, .05]
+
+
+def test_nested_sweep_temp_and_field_outer_with_full_ds_sweep_and_readback(flow, tmp_path, monkeypatch):
+    template = Path(__file__).resolve().parents[1] / "pyflexlab/templates/measure_types.json"
+    monkeypatch.setattr(FileOrganizer, "measure_types_json", json.loads(template.read_text()))
+    flow._out_database_dir_proj = tmp_path
+    monkeypatch.setattr(flow, "add_measurement", lambda *a: None)
+
+    class OffsetITC(SimITC):
+        @property
+        def temperature(self):
+            return super().temperature + .05
+
+    class OffsetMag(SimMag):
+        @property
+        def field(self):
+            return super().field + .001
+
+    itc, mag = OffsetITC(instant=True), OffsetMag(instant=True)
+    itc.ramp_to_temperature = Mock(wraps=itc.ramp_to_temperature)
+    mag.ramp_to_field = Mock(wraps=mag.ramp_to_field)
+    flow.instrs = {"itc": itc, "ips": mag}
+    ds = SimMeter()
+    ds.set_sense_model(lambda: ds.get_output_status()[0] * itc.temperature)
+
+    # 1. Discrete T_sweep outer + I_source_sweep ("0-max-0") inner, no gate meter
+    t_recipe = assemble_recipe(
+        MeasureModules.sweep_current_source("2uA", "1uA", high=0, low=0, sweepmode="0-max-0", meter=ds, compliance="0.1V"),
+        MeasureModules.voltage_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        MeasureModules.sweep_temperature(start=10.0, stop=20.0, step=10.0, sweepmode="manual"),
+        options=RecipeOptions(
+            source_wait=0,
+            sweep_tables=[[10.0, 20.0]],
+            temperature_ramp_rate=2.5,
+            appendix_str="nested-temp",
+        ),
+        shutdown=(ds,),
+    )
+    outer_waits, inner_waits = [], []
+    nested_t = flow.nested_sweep_recipe(
+        t_recipe,
+        outer_column="T_set",
+        outer_readback_column="T",
+        inner_column="I_ds_set",
+        reading_columns=("V_ds",),
+        wait_outer=lambda: outer_waits.append(1),
+        wait_inner=lambda: inner_waits.append(1),
+    )
+    expected_inner_i = MeasureManager.resolve_sweep_values(sweepmode="0-max-0", max_value="2uA", step_value="1uA")
+    mea_t = flow.run_recipe(nested_t)
+    df_t = pd.read_csv(mea_t["file_path"])
+    assert list(df_t.columns) == ["point_id", "outer_idx", "inner_idx", "elapsed_s", "T_set", "T", "I_ds_set", "V_ds"]
+    assert len(df_t) == 2 * len(expected_inner_i)
+    assert len(outer_waits) == 2
+    assert len(inner_waits) == len(df_t)
+    assert [c.kwargs["ramp_rate"] for c in itc.ramp_to_temperature.call_args_list] == [2.5, 2.5]
+    np.testing.assert_allclose(df_t["I_ds_set"], np.tile(expected_inner_i, 2))
+    np.testing.assert_allclose(df_t["V_ds"], df_t["I_ds_set"] * df_t["T"])
+    np.testing.assert_allclose(df_t["T"], df_t["T_set"] + 0.05)
+
+    # 2. Discrete B_sweep ("min-max") outer + V_source_sweep ("0--max-max-0") inner
+    ds.set_sense_model(lambda: ds.get_output_status()[0] * (1 + mag.field) * 1e-6)
+    b_recipe = assemble_recipe(
+        MeasureModules.sweep_voltage_source("0.1V", "0.1V", high=0, low=0, sweepmode="0--max-max-0", meter=ds, compliance="1mA"),
+        MeasureModules.current_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        MeasureModules.sweep_magnetic_field(start=0.0, stop=0.2, step=0.1, sweepmode="min-max"),
+        options=RecipeOptions(source_wait=0, field_ramp_rate=0.15, appendix_str="nested-field"),
+        shutdown=(ds,),
+    )
+    nested_b = flow.nested_sweep_recipe(
+        b_recipe,
+        outer_column="B_set",
+        outer_readback_column="B",
+        inner_column="V_ds_set",
+        reading_columns=("I_ds",),
+    )
+    expected_inner_v = MeasureManager.resolve_sweep_values(sweepmode="0--max-max-0", max_value="0.1V", step_value="0.1V")
+    mea_b = flow.run_recipe(nested_b)
+    df_b = pd.read_csv(mea_b["file_path"])
+    assert list(df_b.columns) == ["point_id", "outer_idx", "inner_idx", "elapsed_s", "B_set", "B", "V_ds_set", "I_ds"]
+    assert [c.kwargs["rate"] for c in mag.ramp_to_field.call_args_list] == [.15] * 3
+    np.testing.assert_allclose(df_b["V_ds_set"], np.tile(expected_inner_v, 3))
+    np.testing.assert_allclose(df_b["I_ds"], df_b["V_ds_set"] * (1 + df_b["B"]) * 1e-6)
+    assert len(df_b) == 3 * len(expected_inner_v)
+    np.testing.assert_allclose(df_b["B"], df_b["B_set"] + 0.001)
+
+
+def test_nested_sweep_validation_and_overlay_series_cap_at_20(flow, tmp_path, monkeypatch):
+    template = Path(__file__).resolve().parents[1] / "pyflexlab/templates/measure_types.json"
+    monkeypatch.setattr(FileOrganizer, "measure_types_json", json.loads(template.read_text()))
+    flow._out_database_dir_proj = tmp_path
+    monkeypatch.setattr(flow, "add_measurement", lambda *a: None)
+
+    ds = SimMeter()
+    bg = SimMeter()
+    ds.set_sense_model(lambda: (ds.get_output_status()[0] + bg.get_output_status()[0]) * 1e-6)
+
+    # Rejects vary external (continuous outer not supported in discrete nested_sweep_recipe)
+    vary_recipe = assemble_recipe(
+        MeasureModules.sweep_voltage_source("0.1V", "0.1V", high=0, low=0, sweepmode="0-max", meter=ds, compliance="1mA"),
+        MeasureModules.current_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        MeasureModules.vary_temperature(start=300.0, stop=2.0),
+        options=RecipeOptions(source_wait=0),
+    )
+    with pytest.raises(ValueError, match="discrete outer"):
+        flow.nested_sweep_recipe(vary_recipe, outer_column="T_set", inner_column="V_ds_set", reading_columns=("I_ds",))
+
+    # Rejects large jump in manual inner sweep when allow_large_jump=False
+    jump_recipe = assemble_recipe(
+        MeasureModules.sweep_voltage_source(1.0, 0.5, high=0, low=0, sweepmode="manual", meter=bg, compliance="4nA"),
+        MeasureModules.sweep_voltage_source(1.0, 0.5, high=0, low=0, sweepmode="manual", meter=ds, compliance="1mA"),
+        MeasureModules.current_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        options=RecipeOptions(source_wait=0, sweep_tables=[[0.0, 0.1], [-1.0, 1.0]], allow_large_jump=False),
+    )
+    with pytest.raises(ValueError, match="large jump"):
+        flow.nested_sweep_recipe(jump_recipe, outer_column="V_g", inner_column="V_ds", reading_columns=("I_ds",))
+
+    # PlotModules.overlay_series caps at 20 curves when 25 inner groups exist, while CSV records all 25
+    inner_25 = [round(-0.12 + 0.01 * i, 4) for i in range(25)]
+    outer_2 = [0.0, 0.1]
+    columns = ("point_id", "outer_idx", "inner_idx", "elapsed_s", "V_g", "V_ds", "I_ds")
+    overlay = PlotModules.overlay_series(
+        0, 0, "V_g", "I_ds",
+        group_col="inner_idx",
+        group_values=inner_25,
+        record_columns=columns,
+        x_label="Vg (V)",
+        y_label="Ids (A)",
+        label_fmt="Vds={value:g}V",
+        max_curves=20,
+    )
+    assert len(overlay) == 20
+    assert overlay[0].line == 0 and overlay[19].line == 19
+    assert overlay[0].line_label == f"Vds={inner_25[0]:g}V"
+
+    plotobj = DataManipulator(1, usetex=False)
+    plot = PlotModules.mapped_plot(
+        init_args=(1, 1, len(overlay)),
+        record_columns=columns,
+        series=overlay,
+        titles=[["Overlay (max 20)"]],
+        plotobj=plotobj,
+        saving_interval=None,
+        init_kwargs={"show": False},
+    )
+    rec_25 = assemble_recipe(
+        MeasureModules.sweep_voltage_source(0.1, 0.1, high=0, low=0, sweepmode="manual", meter=bg, compliance="4nA"),
+        MeasureModules.sweep_voltage_source(0.12, 0.01, high=0, low=0, sweepmode="manual", meter=ds, compliance="1mA"),
+        MeasureModules.current_sense(high=0, low=0, meter=ds, ac_dc="dc"),
+        options=RecipeOptions(source_wait=0, sweep_tables=[outer_2, inner_25], appendix_str="cap20"),
+        plot=plot,
+    )
+    nested_25 = flow.nested_sweep_recipe(
+        rec_25,
+        outer_column="V_g",
+        inner_column="V_ds",
+        reading_columns=("I_ds",),
+    )
+    mea_25 = flow.run_recipe(nested_25)
+    df_25 = pd.read_csv(mea_25["file_path"])
+    np.testing.assert_allclose(df_25.I_ds, (df_25.V_ds + df_25.V_g) * 1e-6, atol=1e-20)
+    assert len(df_25) == 50  # All 2 * 25 points saved in CSV
+    assert len(plotobj.go_f.data) == 20  # Only first 20 curves plotted
+    for trace in plotobj.go_f.data:
+        assert len(trace.x) == 2  # Each of the first 20 curves received both outer points

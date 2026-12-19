@@ -557,6 +557,71 @@ class MeasureModules:
 # ===========plot modules=============
 class PlotModules:
     @staticmethod
+    def overlay_series(
+        row: int,
+        col: int,
+        x_col: PlotSeriesValue,
+        y_col: PlotSeriesValue,
+        *,
+        group_col: str | int,
+        group_values: Sequence[Any],
+        record_columns: Sequence[str] | None = None,
+        x_label: str = "",
+        y_label: str = "",
+        label_fmt: str | Callable[[Any, int], str] = "{value:g}",
+        max_curves: int = 20,
+    ) -> list[PlotSeries]:
+        """Build up to max_curves overlaid PlotSeries grouped by integer index in group_col.
+
+        Rows whose integer value in group_col exceeds max_curves - 1 are ignored
+        in the live plot while still being recorded to CSV.
+        """
+        if isinstance(max_curves, bool) or not isinstance(max_curves, int) or max_curves < 1:
+            logger.raise_error("max_curves must be a positive integer", ValueError, include_traceback=False)
+        if not group_values:
+            logger.raise_error("group_values must be nonempty", ValueError, include_traceback=False)
+        if isinstance(group_col, int) and not isinstance(group_col, bool):
+            group_idx_col = group_col
+        elif isinstance(group_col, str):
+            if record_columns is None or group_col not in record_columns:
+                logger.raise_error(
+                    f"group_col {group_col!r} requires record_columns containing it",
+                    ValueError,
+                    include_traceback=False,
+                )
+            group_idx_col = list(record_columns).index(group_col)
+        else:
+            logger.raise_error("group_col must be a column name or integer index", TypeError, include_traceback=False)
+
+        count = min(len(group_values), max_curves)
+        if len(group_values) > max_curves:
+            logger.warning(
+                "overlay_series capped at %d curves (%d groups requested); plotting first %d curves only",
+                max_curves,
+                len(group_values),
+                max_curves,
+            )
+
+        series_list: list[PlotSeries] = []
+        for idx in range(count):
+            val = group_values[idx]
+            label = label_fmt(val, idx) if callable(label_fmt) else label_fmt.format(value=val, index=idx)
+            series_list.append(
+                PlotSeries(
+                    row,
+                    col,
+                    idx,
+                    x_col,
+                    y_col,
+                    x_label,
+                    y_label,
+                    line_label=label,
+                    when=lambda r, col_i=group_idx_col, target_i=idx: int(r[col_i]) == target_i,
+                )
+            )
+        return series_list
+
+    @staticmethod
     def mapped_plot(
         *,
         init_args: tuple[Any, ...],

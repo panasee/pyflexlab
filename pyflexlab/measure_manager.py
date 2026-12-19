@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import shutil
 from pathlib import Path
 from itertools import product
-from typing import Any, Literal, Generator, Optional, Sequence, Callable
+from typing import Any, Iterable, Literal, Generator, Optional, Sequence, Callable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 import pyvisa
@@ -663,32 +663,15 @@ class MeasureManager(FileOrganizer):
             ramp_step (bool): whether to ramp the step value, if true,
               the step value will be ramped to the next value with the interval set by safe_step of each meter
         """
-        # load the instrument needed
         source_type = source_type.replace("V", "volt").replace("I", "curr")
-
-        if sweepmode == "manual":
-            if sweep_table is None or len(sweep_table) == 0:
-                logger.raise_error("manual sweep requires a nonempty sweep_table", ValueError, include_traceback=False)
-            sweep_table = convert_unit(sweep_table, "")[0]
-
-        if not allow_large_jump and sweepmode == "manual" and len(sweep_table) > 1:
-            # A singleton still ramps to its first point, but has no adjacent jump.
-            largest_jump = np.abs(np.diff(sweep_table)).max()
-            if source_type == "volt":
-                logger.validate(largest_jump < 0.5, f"large jump {largest_jump} in sweep table, if want to force the sweep, set allow_large_jump to True")
-            else:
-                logger.validate(largest_jump < 0.001, f"large jump {largest_jump} in sweep table, if want to force the sweep, set allow_large_jump to True")
-
-        if meter == "6221" and source_type == "volt":
-            raise ValueError("6221 cannot source voltage")
-        # for string meter param, could be like "6430"(call the first meter under the type)
-        # or "6430-0"(call the first meter under the type), or "6430-1"(call the second meter under the type)
+        values = self._source_sweep_values(
+            source_type, ac_dc, sweepmode=sweepmode, max_value=max_value, step_value=step_value,
+            sweep_table=sweep_table, allow_large_jump=allow_large_jump,
+        )
         instr = self.extract_meter_info(meter)
         self._validate_source_mode(instr, ac_dc)
-
-        # convert values to SI and print info
-        max_value = convert_unit(max_value, "")[0]
-        step_value = convert_unit(step_value, "")[0]
+        if meter == "6221" and source_type == "volt":
+            raise ValueError("6221 cannot source voltage")
         if compliance is not None:
             compliance = convert_unit(compliance, "")[0]
         if freq is not None:
@@ -696,97 +679,72 @@ class MeasureManager(FileOrganizer):
         logger.info("Source Meter: %s", instr.meter)
         logger.info("Source Type: %s", source_type)
         logger.info("AC/DC: %s", ac_dc)
-        logger.info("Max Value: %s %s", max_value, "A" if source_type == "curr" else "V")
-        logger.info("Step Value: %s %s", step_value, "A" if source_type == "curr" else "V")
+        logger.info("Max Value: %s", max_value)
+        logger.info("Step Value: %s", step_value)
         logger.info("Compliance: %s %s", compliance, "V" if source_type == "curr" else "A")
         logger.info("Freq: %s Hz", freq)
         logger.info("Sweep Mode: %s", sweepmode)
-        safe_step: dict | float = instr.safe_step
-        if isinstance(safe_step, dict):
-            safe_step: float = safe_step[source_type]
+        yield from self._apply_source_values(
+            instr, source_type, values, compliance=compliance,
+            freq=freq if ac_dc == "ac" else None, source_wait=source_wait,
+            ramp_step=ramp_step, first_point="manual" if sweepmode == "manual" else "direct",
+        )
 
-        # core functional part
-        if ac_dc == "dc":
-            if sweepmode == "0-max-0":
-                value_gen = self.sweep_values(
-                    0, max_value, step_value, mode="start-end-start"
-                )
-            elif sweepmode == "0--max-max-0":
-                value_gen = self.sweep_values(
-                    -max_value, max_value, step_value, mode="0-start-end-0"
-                )
-            elif sweepmode == "0-max--max-max-0":
-                value_gen = self.sweep_values(
-                    max_value, -max_value, step_value, mode="0-start-end-start-0"
-                )
-            elif sweepmode == "0-max":
-                value_gen = self.sweep_values(
-                    0, max_value, step_value, mode="start-end"
-                )
-            elif sweepmode == "manual":
-                value_gen = (i for i in convert_unit(sweep_table, "")[0])
-                instr.ramp_output(
-                    source_type,
-                    sweep_table[0],
-                    interval=safe_step,
-                    compliance=compliance,
-                )
-            else:
-                raise ValueError("sweepmode not recognized")
-            for value_i in value_gen:
-                if ramp_step:
-                    instr.ramp_output(
-                        source_type,
-                        value_i,
-                        interval=safe_step,
-                        compliance=compliance,
-                        no_progress=True,
-                    )
-                else:
-                    instr.uni_output(
-                        value_i, compliance=compliance, type_str=source_type
-                    )
+    @staticmethod
+    def _source_sweep_values(
+        source_type: str, ac_dc: str, *, sweepmode: str, max_value: float | str,
+        step_value: float | str, sweep_table: Sequence[float | str] | None,
+        allow_large_jump: bool,
+    ) -> list[float] | Generator[float, None, None]:
+        if ac_dc == "ac" and sweepmode not in ("0-max-0", "0-max", "manual"):
+            raise ValueError(f"AC source does not support sweepmode {sweepmode!r}")
+        values = MeasureManager._sweep_sequence(
+            sweepmode=sweepmode, max_value=max_value, step_value=step_value, sweep_table=sweep_table,
+        )
+        if isinstance(values, list) and not allow_large_jump and len(values) > 1:
+            largest_jump = np.abs(np.diff(values)).max()
+            limit = 0.5 if source_type == "volt" else 0.001
+            logger.validate(
+                largest_jump < limit,
+                f"large jump {largest_jump} in sweep table, if want to force the sweep, set allow_large_jump to True",
+            )
+        return values
+
+    @staticmethod
+    def _apply_source_values(
+        instr: SourceMeter, source_type: str, values: Iterable[float], *,
+        compliance: float | None, freq: float | None, source_wait: float,
+        first_point: Literal["direct", "manual", "nested"], ramp_step: bool = False,
+    ) -> Generator[float, None, None]:
+        """Write one sweep. Nested restarts ramp without recording intermediate points."""
+        safe_step = instr.safe_step
+        if isinstance(safe_step, dict):
+            safe_step = safe_step[source_type]
+        kwargs = {"compliance": compliance}
+        if freq is not None:
+            kwargs["freq"] = freq
+
+        def write(value: float) -> None:
+            instr.uni_output(value, type_str=source_type, **kwargs)
+            if source_wait:
                 time.sleep(source_wait)
-                yield value_i
-        elif ac_dc == "ac":
-            if sweepmode == "manual":
-                value_gen = (i for i in convert_unit(sweep_table, "")[0])
-                instr.ramp_output(
-                    source_type,
-                    sweep_table[0],
-                    interval=safe_step,
-                    freq=freq,
-                    compliance=compliance,
-                )
-            elif sweepmode == "0-max-0":
-                value_gen = self.sweep_values(
-                    0, max_value, step_value, mode="start-end-start"
-                )
-            elif sweepmode == "0-max":
-                value_gen = self.sweep_values(
-                    0, max_value, step_value, mode="start-end"
-                )
-            else:
-                raise ValueError(f"sweepmode {sweepmode} not recognized")
-            for value_i in value_gen:
-                if ramp_step:
-                    instr.ramp_output(
-                        source_type,
-                        value_i,
-                        interval=safe_step,
-                        freq=freq,
-                        compliance=compliance,
-                        no_progress=True,
-                    )
-                else:
-                    instr.uni_output(
-                        value_i,
-                        freq=freq,
-                        compliance=compliance,
-                        type_str=source_type,
-                    )
+
+        for idx, value in enumerate(values):
+            if idx == 0 and first_point == "manual":
+                instr.ramp_output(source_type, value, interval=safe_step, **kwargs)
+            elif idx == 0 and first_point == "nested":
+                start = float(instr.get_output_status()[0])
+                if not math.isfinite(start):
+                    raise ValueError("initial source output must be finite")
+                # Keep source_wait timing and avoid rewriting either endpoint.
+                for intermediate in instr._ramp_steps(start, value, safe_step)[1:-1]:
+                    write(intermediate)
+            if ramp_step:
+                instr.ramp_output(source_type, value, interval=safe_step, no_progress=True, **kwargs)
                 time.sleep(source_wait)
-                yield value_i
+            else:
+                write(value)
+            yield value
 
     def ext_sweep_apply(
         self,
@@ -798,6 +756,7 @@ class MeasureManager(FileOrganizer):
         sweepmode: Literal["0-max-0", "0--max-max-0", "min-max", "manual"] = "0-max-0",
         sweep_table: Optional[tuple[float | str, ...]] = None,
         field_ramp_rate: float = 0.2,
+        temperature_ramp_rate: float | None = None,
     ) -> Generator[float, None, None]:
         """
         sweep the external field (magnetic/temperature).
@@ -811,6 +770,7 @@ class MeasureManager(FileOrganizer):
             sweepmode (Literal["0-max-0","0--max-max-0","min-max", "manual"]): the mode of the field sweep
             sweep_table (tuple[float,...]): the table of the sweep values (only if sweepmode is "manual")
             field_ramp_rate (float): the rate of the field ramp (T/min)
+            temperature_ramp_rate (float | None): the temperature ramp rate (K/min)
         """
         ext_type = {
             "T": "temp",
@@ -828,35 +788,19 @@ class MeasureManager(FileOrganizer):
             raise ValueError("ext_type not recognized")
         logger.info(f"DISCRETE sweeping mode: {sweepmode}")
         logger.info(f"INSTR: {instr}")
-        max_value = convert_unit(max_value, "")[0]
-        step_value = convert_unit(step_value, "")[0]
-        if min_value is not None:
-            min_value = convert_unit(min_value, "")[0]
-
-        if sweepmode == "0-max-0":
-            value_gen = self.sweep_values(
-                0, max_value, step_value, mode="start-end-start"
-            )
-        elif sweepmode == "0--max-max-0":
-            value_gen = self.sweep_values(
-                -max_value, max_value, step_value, mode="0-start-end-0"
-            )
-        elif sweepmode == "0-max--max-max-0":
-            value_gen = self.sweep_values(
-                max_value, -max_value, step_value, mode="0-start-end-start-0"
-            )
-        elif sweepmode == "min-max":
-            value_gen = self.sweep_values(
-                min_value, max_value, step_value, mode="start-end"
-            )
-        elif sweepmode == "manual":
-            value_gen = (i for i in convert_unit(sweep_table, "")[0])
-        else:
+        if sweepmode == "0-max":
             raise ValueError("sweepmode not recognized")
+        value_gen = self._sweep_sequence(
+            sweepmode=sweepmode, min_value=min_value, max_value=max_value,
+            step_value=step_value, sweep_table=sweep_table,
+        )
 
         for value_i in value_gen:
             if ext_type == "temp":
-                instr.ramp_to_temperature(value_i, wait=True)
+                if temperature_ramp_rate is not None:
+                    instr.ramp_to_temperature(value_i, wait=True, ramp_rate=temperature_ramp_rate)
+                else:
+                    instr.ramp_to_temperature(value_i, wait=True)
             elif ext_type == "mag":
                 instr.ramp_to_field(value_i, rate=field_ramp_rate, wait=True)
             elif ext_type == "angle":
@@ -1345,7 +1289,7 @@ class MeasureManager(FileOrganizer):
             ramp_intervals (list[float]): the intervals for ramping the source, used with care, note the correspondence
             vary_criteria (deprecated): the criteria (no of steps) to judge if the field/temperature is stable
             field_ramp_rate (float): the rate of the field ramp (T/min)
-            temperature_ramp_rate (float | None): the temperature ramp rate for T_vary in K/min (not SI base units);
+            temperature_ramp_rate (float | None): the temperature ramp rate for T_vary and T_sweep in K/min
                                 None keeps the controller's existing non-limited ramp behavior
             special_mea (Literal["normal", "delta"]): whether to do the special measurement, "delta" means the delta current-reversal measurement
             vary_loop (bool): whether to loop the varying, if True, the varying will be looped
@@ -1448,6 +1392,8 @@ class MeasureManager(FileOrganizer):
             else:
                 raise TypeError("unsupported sweep_tables type")
 
+        if ramp_intervals is not None:
+            ramp_intervals = list(ramp_intervals)
         src_lst, sense_lst, oth_lst = self.extract_info_mods(measure_mods, *var_tuple)
         assert len(src_lst) + len(sense_lst) == len(wrapper_lst), (
             "The number of modules and meters should be the same"
@@ -1742,6 +1688,7 @@ class MeasureManager(FileOrganizer):
                         sweepmode=oth_mod["mode"],
                         sweep_table=sweep_table,
                         field_ramp_rate=field_ramp_rate,
+                        temperature_ramp_rate=temperature_ramp_rate,
                     )
                 )
                 sweep_idx.append(record_col_idx)
@@ -2053,6 +2000,65 @@ class MeasureManager(FileOrganizer):
             yield from gen_seq(start_value, end_value, step)
             yield from gen_seq(end_value, start_value, -step)
             yield from gen_seq(start_value, 0, -step)
+
+    @staticmethod
+    def resolve_sweep_values(
+        *,
+        sweepmode: Literal[
+            "0-max-0", "0--max-max-0", "0-max--max-max-0", "0-max", "min-max", "manual"
+        ],
+        max_value: float | str | None = None,
+        step_value: float | str | None = None,
+        min_value: float | str | None = None,
+        sweep_table: Sequence[float | str] | None = None,
+    ) -> list[float]:
+        """Expand a sweep mode and parameters into a concrete list of finite SI floats."""
+        return list(MeasureManager._sweep_sequence(
+            sweepmode=sweepmode, min_value=min_value, max_value=max_value,
+            step_value=step_value, sweep_table=sweep_table,
+        ))
+
+    @staticmethod
+    def _sweep_sequence(
+        *, sweepmode: str, max_value: float | str | None, step_value: float | str | None,
+        min_value: float | str | None = None, sweep_table: Sequence[float | str] | None = None,
+    ) -> list[float] | Generator[float, None, None]:
+        """Validate inputs eagerly, keeping calculated sweeps lazy."""
+        if sweepmode == "manual":
+            if sweep_table is None or len(sweep_table) == 0:
+                logger.raise_error(
+                    "manual sweep requires a nonempty sweep_table",
+                    ValueError,
+                    include_traceback=False,
+                )
+            values = [float(v) for v in convert_unit(list(sweep_table), "")[0]]
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("sweep values must be finite")
+            return values
+        if max_value is None or step_value is None:
+            raise ValueError("non-manual sweep requires max_value and step_value")
+        maximum = float(convert_unit(max_value, "")[0])
+        step = float(convert_unit(step_value, "")[0])
+        if not math.isfinite(maximum):
+            raise ValueError("max_value must be finite")
+        if not math.isfinite(step) or step == 0:
+            raise ValueError("step_value must be finite and nonzero")
+        if sweepmode == "0-max-0":
+            return MeasureManager.sweep_values(0.0, maximum, step, mode="start-end-start")
+        if sweepmode == "0--max-max-0":
+            return MeasureManager.sweep_values(-maximum, maximum, step, mode="0-start-end-0")
+        if sweepmode == "0-max--max-max-0":
+            return MeasureManager.sweep_values(maximum, -maximum, step, mode="0-start-end-start-0")
+        if sweepmode == "0-max":
+            return MeasureManager.sweep_values(0.0, maximum, step, mode="start-end")
+        if sweepmode == "min-max":
+            if min_value is None:
+                raise ValueError("min-max sweep requires min_value")
+            minimum = float(convert_unit(min_value, "")[0])
+            if not math.isfinite(minimum):
+                raise ValueError("min_value must be finite")
+            return MeasureManager.sweep_values(minimum, maximum, step, mode="start-end")
+        raise ValueError(f"sweepmode {sweepmode!r} not recognized")
 
     @staticmethod
     def extract_info_mods(

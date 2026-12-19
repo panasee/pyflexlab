@@ -86,7 +86,8 @@ def test_instant_externals():
     assert itc.status == mag.status == "HOLD"
 
 
-def test_simulated_scan_csv(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_simulated_scan_csv(tmp_path, monkeypatch, nested, instant_meter_io):
     # Only isolate the database. Exercise all source, read and shutdown methods.
     flow = object.__new__(MeasureFlow)
     flow._csv_fast_writer = None
@@ -103,13 +104,18 @@ def test_simulated_scan_csv(tmp_path, monkeypatch):
             meter=meter, compliance="1mA", freq=freq) for meter, freq in [(gate, None), (ds, 17)]),
         MeasureModules.current_sense(high=1, low=0, meter=ds, ac_dc="dc"),
         MeasureModules.voltage_sense(high=1, low=0, meter=lockin, ac_dc="ac"),
-        options=RecipeOptions(source_wait=0),
+        options=RecipeOptions(source_wait=0, sweep_tables=tables if nested else None),
         shutdown=(gate, ds),
     )
     columns = ("signal", "X", "Y", "R", "phase")
-    plan = flow.create_scan_plan(*tables, mode="forward")
-    recipe = flow.scan_recipe(plan, recipe, reading_columns=columns)
-    expected = plan.points.x + 2 * plan.points.y
+    if nested:
+        recipe = flow.nested_sweep_recipe(recipe, outer_column="gate", inner_column="drive",
+                                          reading_columns=columns)
+        expected = [0., .4, .1, .5]
+    else:
+        plan = flow.create_scan_plan(*tables, mode="forward")
+        recipe = flow.scan_recipe(plan, recipe, reading_columns=columns)
+        expected = plan.points.x + 2 * plan.points.y
     frame = pd.read_csv(flow.run_recipe(recipe)["file_path"])
     np.testing.assert_allclose(frame.signal, expected)
     np.testing.assert_allclose(frame.R, 5.)

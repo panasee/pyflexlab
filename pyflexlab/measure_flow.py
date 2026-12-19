@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time
 import math
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
@@ -30,7 +30,7 @@ from functools import wraps
 
 from pyomnix.data_process import DataManipulator
 from pyomnix.omnix_logger import get_logger
-from pyomnix.utils import combined_generator_list
+from pyomnix.utils import combined_generator_list, convert_unit
 
 from pyflexlab.equip_wrapper import Meter, SourceMeter, WrapperSR830, WrapperSR860
 from pyflexlab.constants import _validate_nonnegative
@@ -119,6 +119,7 @@ class PulseStep: # single pulse event
 
 PULSE_COLUMNS = ("cycle_id", "pulse_id", "sample_id", "phase", "pulse_value",
                  "pulse_width_s", "read_bias", "elapsed_s", "time_since_pulse_s", "I_read")  # Ordered ten-column row schema
+NESTED_SWEEP_INDEX_COLUMNS = ("point_id", "outer_idx", "inner_idx", "elapsed_s")
 
 
 @dataclass(slots=True)
@@ -313,6 +314,274 @@ class MeasureFlow(LegacyMeasureFlow):
                 if not all(math.isfinite(v) for v in readings):
                     logger.raise_error("scan readings must be finite", ValueError, include_traceback=False)
                 yield (*values, *fixed_values, time.monotonic() - start, *readings)
+
+    def nested_sweep_recipe(
+        self,
+        recipe: MeasurementRecipe,
+        *,
+        outer_column: str,
+        inner_column: str,
+        reading_columns: Sequence[str],
+        fixed_source_columns: Sequence[str] = (),
+        outer_readback_column: str | None = None,
+        outer_source_index: int | None = None,
+        wait_outer: Callable[[], None] | None = None,
+        wait_inner: Callable[[], None] | None = None,
+    ) -> MeasurementRecipe:
+        """Adapt a recipe into a discrete outer x inner sweep saved to one unified CSV.
+
+        Supports two discrete outer layouts:
+        1. External outer sweep (T_sweep / B_sweep / a_sweep) + one I/V inner sweep;
+        2. Two I/V sweeps (default: first sweep is outer, second is inner; override via outer_source_index).
+
+        outer_source_index counts only sweeping sources, excluding fixed sources.
+        The inner source holds its last setpoint while the outer axis moves and
+        wait_outer runs, then ramps back to the first point of the next sweep.
+
+        Optional fixed I/V sources (e.g. fixed gate(s)) and fixed externals (T/B/a)
+        are preserved. The outer axis advances once per outer step while the inner
+        source executes its full sequence (discrete points or sweep mode) at every
+        outer step. Output rows begin with NESTED_SWEEP_INDEX_COLUMNS followed by
+        outer_column, optional outer_readback_column, inner_column,
+        fixed_source_columns, and reading_columns.
+        """
+        if recipe.record_source is not None:
+            logger.raise_error("nested sweep recipes require measurement modules", ValueError, include_traceback=False)
+        sources, senses, externals = self.extract_info_mods(recipe.measure_mods, *recipe.args)
+        if not senses:
+            logger.raise_error("nested sweep recipes require at least one sense module", ValueError, include_traceback=False)
+        if any(ext["sweep_fix"] == "vary" for ext in externals):
+            logger.raise_error(
+                "nested sweep recipes only support discrete outer sweeps (not vary)",
+                ValueError, include_traceback=False,
+            )
+
+        sweep_sources: list[tuple[int, str, dict[str, Any]]] = []
+        fixed_source_positions: list[int] = []
+        for idx, source in enumerate(sources):
+            active = [(k, cfg) for k, cfg in source.items() if cfg["sweep_fix"] is not None]
+            if len(active) != 1:
+                logger.raise_error("each source module must specify exactly one I/V channel", ValueError, include_traceback=False)
+            mod_key, cfg = active[0]
+            if cfg["sweep_fix"] == "sweep" and cfg["ac_dc"] in ("ac", "dc"):
+                sweep_sources.append((idx, mod_key, cfg))
+            elif cfg["sweep_fix"] == "fixed" and cfg["ac_dc"] in ("ac", "dc"):
+                fixed_source_positions.append(idx)
+            else:
+                logger.raise_error(
+                    "nested sweep recipes support I/V sweep and fixed sources only",
+                    ValueError, include_traceback=False,
+                )
+            self._validate_source_mode(self.extract_meter_info(recipe.wrapper_lst[idx]), cfg["ac_dc"])
+
+        sweep_externals = [(idx, ext) for idx, ext in enumerate(externals) if ext["sweep_fix"] == "sweep"]
+        fixed_externals = [(idx, ext) for idx, ext in enumerate(externals) if ext["sweep_fix"] == "fixed"]
+
+        if len(sweep_externals) == 1 and len(sweep_sources) == 1:
+            if outer_source_index is not None:
+                logger.raise_error(
+                    "outer_source_index is only valid when both outer and inner sweeps are sources",
+                    ValueError, include_traceback=False,
+                )
+            ext_idx, ext_cfg = sweep_externals[0]
+            outer_gen_pos = len(sources) + len(senses) + ext_idx
+            outer_ext_name: str | None = ext_cfg["name"]
+            inner_pos, inner_mod_key, inner_cfg = sweep_sources[0]
+        elif len(sweep_externals) == 0 and len(sweep_sources) == 2:
+            if outer_readback_column is not None:
+                logger.raise_error(
+                    "outer_readback_column is only supported for external outer sweeps",
+                    ValueError, include_traceback=False,
+                )
+            sel = 0 if outer_source_index is None else outer_source_index
+            if isinstance(sel, bool) or not isinstance(sel, int) or sel not in (0, 1):
+                logger.raise_error("outer_source_index must be 0 or 1", ValueError, include_traceback=False)
+            outer_gen_pos = sweep_sources[sel][0]
+            outer_ext_name = None
+            inner_pos, inner_mod_key, inner_cfg = sweep_sources[1 - sel]
+        else:
+            logger.raise_error(
+                "nested sweep recipes require either one external sweep + one source sweep, or two source sweeps",
+                ValueError, include_traceback=False,
+            )
+
+        if len(fixed_source_columns) != len(fixed_source_positions):
+            logger.raise_error("fixed_source_columns must match the fixed source count", ValueError, include_traceback=False)
+        expected_readings = sum(4 if sense["ac_dc"] == "ac" else 1 for sense in senses) + len(fixed_externals)
+        if len(reading_columns) != expected_readings:
+            logger.raise_error("reading_columns must match the sense and fixed-external output width", ValueError, include_traceback=False)
+
+        outer_cols = (outer_column,) if outer_readback_column is None else (outer_column, outer_readback_column)
+        columns = (*NESTED_SWEEP_INDEX_COLUMNS, *outer_cols, inner_column, *fixed_source_columns, *reading_columns)
+        all_columns = (*columns, *recipe.extra_record_columns)
+        if any(not isinstance(c, str) or not c for c in all_columns) or len(set(all_columns)) != len(all_columns):
+            logger.raise_error("nested sweep column names must be nonempty and unique", ValueError, include_traceback=False)
+
+        raw_tables = recipe.measure_kwargs.get("sweep_tables")
+        tables = tuple(tuple(t) for t in raw_tables) if raw_tables is not None else ()
+        manual_count = sum(cfg["mode"] == "manual" for _, _, cfg in sweep_sources)
+        manual_count += sum(ext["mode"] == "manual" for _, ext in sweep_externals)
+        if len(tables) < manual_count:
+            raise ValueError(f"nested sweep requires {manual_count} sweep_tables for manual sweeps")
+
+        # Match get_measure_dict's table order, independent of which axis is outer.
+        table_iter = iter(tables)
+        allow_large_jump = recipe.measure_kwargs.get("allow_large_jump", False)
+        for idx, key, cfg in sweep_sources:
+            values = self._source_sweep_values(
+                "curr" if key == "I" else "volt", cfg["ac_dc"], sweepmode=cfg["mode"],
+                max_value=cfg["max"], step_value=cfg["step"],
+                sweep_table=next(table_iter) if cfg["mode"] == "manual" else None,
+                allow_large_jump=allow_large_jump,
+            )
+            if idx == inner_pos:
+                inner_values = tuple(values)
+        for _, ext in sweep_externals:
+            if ext["mode"] == "0-max":
+                raise ValueError("external sweep does not support sweepmode '0-max'")
+            self._sweep_sequence(
+                sweepmode=ext["mode"], min_value=ext["start"], max_value=ext["stop"],
+                step_value=ext["step"], sweep_table=next(table_iter) if ext["mode"] == "manual" else None,
+            )
+
+        inner_source_type = "curr" if inner_mod_key == "I" else "volt"
+        inner_compliance = (
+            None
+            if recipe.compliance_lst[inner_pos] is None
+            else float(convert_unit(recipe.compliance_lst[inner_pos], "")[0])
+        )
+        inner_freq = (
+            None
+            if inner_cfg["freq"] is None
+            else float(convert_unit(inner_cfg["freq"], "Hz")[0])
+        )
+        source_wait = float(recipe.measure_kwargs.get("source_wait", 0.05))
+        _validate_nonnegative(source_wait, "source_wait")
+
+        source_count = len(sources)
+        sense_count = len(senses)
+        fixed_src_tuple = tuple(fixed_source_positions)
+        fixed_ext_tuple = tuple(idx for idx, _ in fixed_externals)
+        inner_mode = inner_cfg["mode"]
+
+        def prepare_nested(mea_dict: dict[str, Any]) -> None:
+            all_gens = mea_dict["gen_lst"]
+            outer_gen = all_gens[outer_gen_pos]
+            unused_inner_gen = all_gens[inner_pos]
+            fixed_source_gens = [all_gens[i] for i in fixed_src_tuple]
+            read_gens = [all_gens[source_count + i] for i in range(sense_count)] + [
+                all_gens[source_count + sense_count + i] for i in fixed_ext_tuple
+            ]
+            outer_readback_gen = (
+                self.sense_apply(outer_ext_name, if_during_vary=False)
+                if outer_readback_column is not None and outer_ext_name is not None
+                else None
+            )
+            inner_meter = self.extract_meter_info(recipe.wrapper_lst[inner_pos])
+            mea_dict["gen_lst"] = self.nested_sweep_records(
+                outer_gen=outer_gen,
+                unused_inner_gen=unused_inner_gen,
+                inner_meter=inner_meter,
+                inner_values=inner_values,
+                inner_source_type=inner_source_type,
+                inner_compliance=inner_compliance,
+                inner_freq=inner_freq,
+                inner_mode=inner_mode,
+                source_wait=source_wait,
+                fixed_source_gens=fixed_source_gens,
+                read_gens=read_gens,
+                outer_readback_gen=outer_readback_gen,
+                wait_outer=wait_outer,
+                wait_inner=wait_inner,
+            )
+            mea_dict["swp_idx"] = [columns.index(outer_column), columns.index(inner_column)]
+
+        next_kwargs = {
+            **recipe.measure_kwargs,
+            "if_combine_gen": False,
+            "with_timer": False,
+            "manual_record_columns": list(columns),
+        }
+        if tables:
+            next_kwargs["sweep_tables"] = tables
+        else:
+            next_kwargs.pop("sweep_tables", None)
+        return replace(
+            recipe,
+            measure_kwargs=next_kwargs,
+            after_prepare=add_after(prepare_nested, recipe.after_prepare or noop),
+        )
+
+    def nested_sweep_records(
+        self,
+        *,
+        outer_gen: Iterator[Any],
+        unused_inner_gen: Iterator[Any] | None = None,
+        inner_meter: SourceMeter,
+        inner_values: Sequence[float],
+        inner_source_type: str,
+        inner_compliance: float | None,
+        inner_freq: float | None,
+        inner_mode: str,
+        source_wait: float,
+        fixed_source_gens: Sequence[Iterator[Any]] = (),
+        read_gens: Sequence[Iterator[Any]],
+        outer_readback_gen: Iterator[Any] | None = None,
+        wait_outer: Callable[[], None] | None = None,
+        wait_inner: Callable[[], None] | None = None,
+    ) -> Iterator[RecordTuple]:
+        """Execute a discrete outer sweep with a full inner source sweep at every outer point."""
+        if not inner_values or not read_gens:
+            logger.raise_error("nested_sweep_records requires nonempty inner_values and read_gens", ValueError, include_traceback=False)
+        fixed_rows = combined_generator_list(list(fixed_source_gens)) if fixed_source_gens else None
+        read_rows = combined_generator_list(list(read_gens))
+
+        with ExitStack() as cleanup:
+            for gen in (outer_gen, unused_inner_gen, outer_readback_gen, *fixed_source_gens, *read_gens, fixed_rows, read_rows):
+                if gen is not None and hasattr(gen, "close"):
+                    cleanup.callback(gen.close)
+            if not all(math.isfinite(v) for v in inner_values):
+                raise ValueError("inner sweep values must be finite")
+            self._validate_source_mode(inner_meter, "ac" if inner_freq is not None else "dc")
+
+            fixed_values: tuple[Any, ...] = ()
+            if fixed_rows is not None:
+                fixed_values = tuple(next(fixed_rows))
+                if not all(math.isfinite(v) for v in fixed_values):
+                    logger.raise_error("fixed source outputs must be finite", ValueError, include_traceback=False)
+
+            start = time.monotonic()
+            point_id = 0
+            for outer_idx, outer_val in enumerate(outer_gen):
+                outer_scalar = float(outer_val)
+                if not math.isfinite(outer_scalar):
+                    logger.raise_error("outer sweep setpoint must be finite", ValueError, include_traceback=False)
+                if wait_outer is not None:
+                    wait_outer()
+                inner_gen = self._apply_source_values(
+                    inner_meter, inner_source_type, inner_values, compliance=inner_compliance,
+                    freq=inner_freq, source_wait=source_wait,
+                    first_point="nested" if outer_idx > 0 or inner_mode == "manual" else "direct",
+                )
+                with closing(inner_gen):
+                    for inner_idx, target in enumerate(inner_gen):
+                        if wait_inner is not None:
+                            wait_inner()
+                        outer_tuple = (outer_scalar,)
+                        try:
+                            if outer_readback_gen is not None:
+                                rb = float(next(outer_readback_gen))
+                                if not math.isfinite(rb):
+                                    raise ValueError("outer readback must be finite")
+                                outer_tuple = (outer_scalar, rb)
+                            readings = next(read_rows)
+                        except StopIteration as exc:
+                            raise RuntimeError(f"nested sweep reading ended before point {point_id}") from exc
+                        if not all(math.isfinite(v) for v in readings):
+                            raise ValueError("nested sweep readings must be finite")
+                        yield (point_id, outer_idx, inner_idx, time.monotonic() - start,
+                               *outer_tuple, target, *fixed_values, *readings)
+                        point_id += 1
 
     def pulse_records(self, steps: Iterable[PulseStep], *, apply: Callable[[PulseStep], None],
                       restore_read: Callable[[], None], read: Callable[[], float],
