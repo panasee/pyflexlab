@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from typing_extensions import Unpack
 
-from qcodes.utils.validators import Enum, Lists, Numbers
+from qcodes.validators import Enum, Lists, Numbers
 from qcodes.parameters import create_on_off_val_mapping
 import warnings
 

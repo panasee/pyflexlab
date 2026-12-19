@@ -3,7 +3,7 @@
 import numpy as np
 from qcodes.instrument.visa import VisaInstrument
 from qcodes.parameters import Parameter
-from qcodes.utils import validators as vals
+from qcodes import validators as vals
 
 
 class MercuryITC(VisaInstrument):

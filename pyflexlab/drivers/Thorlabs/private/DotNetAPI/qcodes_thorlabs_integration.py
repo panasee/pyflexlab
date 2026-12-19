@@ -5,9 +5,10 @@ import sys
 from decimal import Decimal as PyDecimal
 from typing import Callable, Dict, Optional, Tuple, Union, Any
 import numpy as np
-from qcodes import Instrument
+from qcodes.instrument import Instrument
 from qcodes.instrument.channel import InstrumentModule
-from qcodes.utils.validators import Validator, range_str
+from qcodes.validators import Validator
+from qcodes.validators.validators import range_str
 import clr
 from pyomnix.omnix_logger import get_logger
 
