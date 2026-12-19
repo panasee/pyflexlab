@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from itertools import count
+from unittest.mock import Mock, call
 
 import pandas as pd
 import pytest
@@ -59,7 +60,7 @@ class DeterministicVaryMagnet:
 
 
 @pytest.fixture
-def offline_flow(tmp_path, monkeypatch):
+def offline_flow(tmp_path, monkeypatch, instant_meter_io):
     template = Path(__file__).resolve().parents[1] / "pyflexlab/templates/measure_types.json"
     monkeypatch.setattr(FileOrganizer, "measure_types_json", json.loads(template.read_text(encoding="utf-8")))
     flow = object.__new__(MeasureFlow)
@@ -78,21 +79,17 @@ def offline_flow(tmp_path, monkeypatch):
 
 def _make_source_and_sense():
     source = SimMeter()
-    source.setup = Mock()
-    source.uni_output = Mock(side_effect=lambda val, **kw: val)
-    source.ramp_output = Mock()
-    source.output_switch = Mock()
-
-    sense = SimMeter()
-    sense.setup = Mock()
-    counter = {"n": 0}
-
-    def live_sense(type_str: str) -> float:
-        counter["n"] += 1
-        return 0.1 * counter["n"]
-
-    sense.sense_delay = Mock(side_effect=live_sense)
+    source.output_switch = Mock(wraps=source.output_switch)
+    samples = count(1)
+    sense = SimMeter(sense_model=lambda: source.get_output_status()[0] * 1000 * next(samples))
     return source, sense
+
+
+def _assert_shutdown(source):
+    assert source.output_switch.call_args_list.count(call("off")) == 1
+    assert not source.info()["output_status"]
+    assert source.get_output_status()[0] == 0
+    assert source.compliance == 1
 
 
 def test_default_vary_stops_after_reaching_endpoint(offline_flow):
@@ -122,7 +119,7 @@ def test_default_vary_stops_after_reaching_endpoint(offline_flow):
     assert len(df) >= 5
     assert df["B"].iloc[-1] == pytest.approx(0.5, abs=1e-3)
     assert offline_flow._csv_fast_writer is None
-    source.output_switch.assert_called_once_with("off")
+    _assert_shutdown(source)
 
 
 def test_continue_after_vary_rejects_vary_loop_true(offline_flow):
@@ -196,11 +193,11 @@ def test_continue_after_vary_reads_real_values_after_endpoint_and_cleans_up_on_i
     post_b = [row[3] for row in post_endpoint_rows]
     post_v = [row[2] for row in post_endpoint_rows]
     assert post_b == pytest.approx([0.5, 0.5001, 0.5002, 0.5003])
-    assert len(set(post_v)) == 4
+    assert post_v == pytest.approx([.1 * i for i in range(len(all_rows) - 3, len(all_rows) + 1)])
 
     # Cleanup finalized the CSV and ran all shutdown targets.
     assert offline_flow._csv_fast_writer is None
-    source.output_switch.assert_called_once_with("off")
+    _assert_shutdown(source)
     assert shutdown_events == ["shutdown"]
 
     df = pd.read_csv(tmp_path / "data.csv")
@@ -238,6 +235,7 @@ def test_continue_after_vary_with_finite_source_sweep_still_ends_on_sweep_exhaus
 
     assert list(df.columns) == ["time", "I_source", "V", "B"]
     assert len(df) == 4
+    assert df["V"].tolist() == pytest.approx([0., .2, .6, 1.2])
     assert df["I_source"].tolist() == pytest.approx([0.0, 1e-4, 2e-4, 3e-4])
     assert magnet.ramp_calls == [(0.0, True), (0.5, False)]
-    source.output_switch.assert_called_once_with("off")
+    _assert_shutdown(source)

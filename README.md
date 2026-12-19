@@ -297,6 +297,50 @@ python -m py_compile pyflexlab/recipe_builder_gui.py pyflexlab/recipe_builders.p
 Use the Python executable from the project environment when working on the local
 Windows checkout.
 
+### Offline measurement tests
+
+For new measurement workflows, start with a recipe integration test using
+`SimMeter`. Run the recipe through `MeasureFlow.run_recipe()`, write to
+`tmp_path`, and check the CSV against the planned setpoints and expected
+readings. Verify that shutdown turns off the configured sources and closes
+the writer on both completion and failure. See
+[`test_simulated_scan_csv`](tests/test_simulated.py) for a working example.
+
+Base simulated readings on **actual output**. `get_output_status()` returns
+`(actual, target, range)`. The target can remain nonzero after shutdown.
+This example models a 1 MΩ load and catches a missing output or shutdown.
+
+```python
+from math import isclose
+from pyflexlab.equip_wrapper.simulated import SimMeter
+
+source = SimMeter()
+reader = SimMeter(sense_model=lambda: source.get_output_status()[0] / 1e6)
+source.dc_output("100mV", type_str="volt", compliance="1uA")
+assert isclose(reader.sense("curr"), 100e-9)
+source.shutdown()
+assert reader.sense("curr") == 0
+```
+
+| What to verify | How to test it |
+| --- | --- |
+| DC or lock-in readings | Return a scalar for DC or `(X, Y)` for AC from a zero-argument model. Check the computed magnitude and phase in degrees. |
+| Repeatability | Use a deterministic model. For noise tests, set both `seed` and `noise_std` in the constructor. |
+| Call order and ramp steps | Use a spy such as `source.uni_output = Mock(wraps=source.uni_output)` from `unittest.mock` to record calls while exercising the simulator. |
+| Invalid input and failures | Assert that invalid input causes no writes. Use `Mock(side_effect=...)` for targeted failures or a finite model such as `iter([0.1]).__next__` to raise `RuntimeError` on the second read. |
+| Fast offline scans | Request the `instant_meter_io` pytest fixture to remove meter sleeps while keeping ramp steps. Use `SimITC(instant=True)` and `SimMag(instant=True)` for immediate setpoints. |
+
+For timing, drift, or stabilization tests, preserve the behavior under test.
+Use a controlled clock or a scripted sequence of readings, as in
+[the vary tests](tests/test_continue_after_vary.py). A simulator verifies
+workflow behavior only. Device-specific commands still need driver tests.
+
+Run the focused checks from the repository root.
+
+```bash
+python -m pytest tests/test_simulated.py tests/test_scan_workflow.py tests/test_continue_after_vary.py -q
+```
+
 ---
 
 <div align="center">
