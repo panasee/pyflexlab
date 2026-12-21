@@ -241,14 +241,10 @@ def main(argv=None):
     handoff.add_argument("--session", default=os.environ.get("PYFLEXLAB_AI_SESSION"))
     handoff.add_argument("--on-demand", action="store_true",
                          help="Start disconnected and require an explicit connect_session call")
-    parser.add_argument("--shared-version", nargs=3, metavar=("PYFLEXLAB", "PYOMNIX", "SKILL"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--structured-only", action="store_true", help="Disable all Python tools")
     mode.add_argument("--start-kernel", action="store_true", help="Prestart the Agent Kernel")
     args = parser.parse_args(argv)
-    if args.shared_version:
-        from .setup import check_shared_versions
-        check_shared_versions(args.shared_version)
     if args.on_demand:
         if args.start_kernel:
             parser.error("--start-kernel requires a startup grant")

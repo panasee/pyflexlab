@@ -1,6 +1,7 @@
 """Private setup check. Only a temporary SimMeter is used."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -66,5 +67,7 @@ async def check(project, command, args):
 
 
 if __name__ == "__main__":
+    # Keep even the simulated Host's database paths inside the temporary project.
+    os.environ["PYLAB_LOCAL_SPECIFIC"] = os.environ["PYLAB_OUT_SPECIFIC"] = str(Path.cwd())
     report = asyncio.run(check(Path.cwd(), sys.argv[1], sys.argv[2:]))
     Path("result.json").write_text(json.dumps(report), encoding="utf-8")

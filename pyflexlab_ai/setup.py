@@ -1,18 +1,15 @@
-"""Project-only registration from an installed PyFlexLab distribution."""
+"""User and project registration from an installed PyFlexLab distribution."""
 from hashlib import sha256
 from importlib import metadata
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import sysconfig
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import tomllib
 import venv
-
-from ._database import output_database
 
 
 SKILL = "pyflexlab-measure"
@@ -24,24 +21,6 @@ SOURCE = Path(__file__).resolve().parents[1] / "pyflexlab" / "ai" / "skills" / S
 
 def _documents(folder):
     return {name: (folder / name).read_bytes() for name in DOCUMENTS}
-
-
-def _versions(documents):
-    packages = [metadata.version(name) for name in ("pyflexlab", "pyomnix")]
-    # Only literal version tokens may enter the PowerShell command.
-    if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+!-]*", v) for v in packages):
-        raise ValueError("Invalid package version for the shared launcher")
-    digest = sha256()
-    for name in DOCUMENTS:
-        digest.update(sha256(documents[name].replace(b"\r\n", b"\n")).digest())
-    return [*packages, digest.hexdigest()]
-
-
-def check_shared_versions(expected):
-    actual = _versions(_documents(SOURCE))
-    if actual != expected:
-        raise ValueError(f"Shared PyFlexLab, PyOmnix or Skill mismatch. Expected {expected}, "
-                         f"installed {actual}. Match the packages and rerun setup --shared.")
 
 
 def _run(command, *, cwd):
@@ -98,12 +77,13 @@ def _merge_config(raw, server, previous):
         merged = raw + (b"\n\n" if raw else b"") + _section(server)
     elif existing["pyflexlab"] == server:
         return raw
-    elif previous and existing["pyflexlab"] == previous and raw.count(_section(previous)) == 1:
+    elif (previous and previous["command"] == server["command"]
+          and existing["pyflexlab"] == previous and raw.count(_section(previous)) == 1):
         merged = raw.replace(_section(previous), _section(server))
     else:
-        raise ValueError("Conflicting mcp_servers.pyflexlab in .codex/config.toml. Review it first.")
+        raise ValueError("Conflicting mcp_servers.pyflexlab in config.toml. Review it first.")
     if tomllib.loads(merged.decode("utf-8-sig"))["mcp_servers"]["pyflexlab"] != server:
-        raise ValueError("Unable to register the project MCP server")
+        raise ValueError("Unable to register the MCP server")
     return merged
 
 
@@ -127,103 +107,95 @@ def _verify(python, server):
         return json.loads(report.read_text(encoding="utf-8"))
 
 
-def _shared_key(existing):
-    # Only reuse a directory identifier. Never execute the synced command
-    # during setup. The complete section is checked against a fresh one.
-    if isinstance(existing, dict) and existing.get("command") == "powershell.exe":
-        args = existing.get("args")
-        if isinstance(args, list) and args and isinstance(args[-1], str):
-            match = re.search(r"pyflexlab-agent-([0-9a-f]{16})\\Scripts\\python\.exe", args[-1])
-            if match:
-                return match[1]
-    return None
+def _check_link(target):
+    if target.parent.resolve() != target.parent:
+        raise ValueError(f"Refusing redirected Skill directory: {target.parent}")
+    if target.is_symlink():
+        if target.resolve() != SOURCE:
+            raise ValueError(f"Skill link points elsewhere: {target}")
+    elif target.exists() or target.is_junction():
+        raise ValueError(f"Skill path already exists: {target}. Review it first. "
+                         "For an existing copy, rerun with --copy-skill.")
 
 
-def configure(project=None, *, structured_only=False, shared=False, update_shared=False):
-    if update_shared and not shared:
-        raise ValueError("--update-shared requires --shared")
-    if shared and os.name != "nt":
-        raise ValueError("Shared launchers require Windows")
-    database = output_database() if shared and project is None else None
-    if database is not None:
-        project = database / "codex"
-        if project.resolve() != project:
-            raise ValueError(f"Refusing redirected workspace: {project}")
-        project.mkdir(exist_ok=True)
-    project = Path(project if project is not None else Path.cwd()).resolve(strict=True)
+def configure(project=None, *, structured_only=False, global_install=False, copy_skill=False):
     home = Path.home().resolve()
-    if not project.is_dir() or project == home:
-        raise ValueError("Choose an experiment directory, not the global home directory.")
-    config = project / ".codex" / "config.toml"
+    if global_install:
+        if project is not None:
+            raise ValueError("Global setup cannot specify a project")
+        base = Path(os.environ.get("CODEX_HOME", home / ".codex"))
+        if not base.is_absolute():
+            raise ValueError("CODEX_HOME must be an absolute directory")
+        config = base / "config.toml"
+        target = base / "skills" / SKILL
+        scope = "global"
+    else:
+        project = Path(project if project is not None else Path.cwd()).resolve(strict=True)
+        if not project.is_dir() or project == home:
+            raise ValueError("Choose an experiment directory, not the global home directory.")
+        base = project
+        config = project / ".codex" / "config.toml"
+        target = project / ".agents" / "skills" / SKILL
+        scope = "local"
     if config.resolve() != config:
-        raise ValueError(f"Refusing redirected project file: {config}")
+        raise ValueError(f"Refusing redirected config file: {config}")
     raw = config.read_bytes() if config.exists() else None
-    servers = tomllib.loads((raw or b"").decode("utf-8-sig")).get("mcp_servers", {})
-    if not isinstance(servers, dict):
-        raise ValueError("Invalid mcp_servers configuration")
-    existing = servers.get("pyflexlab")
-    synced_key = _shared_key(existing)
-    shared = shared or synced_key is not None
-    if synced_key and os.name != "nt":
-        raise ValueError("Shared launchers require Windows")
-    key = synced_key or sha256(os.fsencode(os.path.normcase(str(project)))).hexdigest()[:16]
-    root = home / ".venvs" / f"pyflexlab-agent-{key}"
+    key = sha256(os.fsencode(os.path.normcase(str(base)))).hexdigest()[:16]
+    prefix = "pyflexlab-agent-global" if global_install else "pyflexlab-agent"
+    root = home / ".venvs" / f"{prefix}-{key}"
     python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     manifest = root / "pyflexlab-setup.json"
     old = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
-    if old and (old["project"] != str(project) or old["base_python"] != sys.executable):
-        raise ValueError(f"Project already configured with {old['base_python']}. Check {manifest}.")
-    structured_only = (structured_only or old.get("structured_only", False)
-                       or bool(synced_key and existing["args"][-1].endswith(" --structured-only")))
-    documents = _documents(SOURCE)
+    if old and (old["project"] != (str(project) if project else None)
+                or old["base_python"] != sys.executable):
+        raise ValueError(f"Already configured with {old['base_python']}. Check {manifest}.")
+    structured_only = structured_only or old.get("structured_only", False)
     args = [*FLAGS, "-m", "pyflexlab_ai.mcp", "--on-demand"]
-    if shared:
-        versions = _versions(documents)
-        if synced_key and not update_shared:
-            previous = existing["args"][-1].partition(" --shared-version ")[2].split()[:3]
-            if previous != versions:
-                raise ValueError("Shared version mismatch. Match PyFlexLab, PyOmnix and Skill "
-                                 "or explicitly approve an upgrade with --shared --update-shared. "
-                                 f"Installed: {versions}. Shared: {previous or 'unversioned'}")
-        args.extend(["--shared-version", *versions])
     if structured_only:
         args.append("--structured-only")
     server = dict(command=str(python), args=args, startup_timeout_sec=30, tool_timeout_sec=180)
-    if shared:
-        launch = f"& (Join-Path $env:USERPROFILE '.venvs\\{root.name}\\Scripts\\python.exe')"
-        server.update(command="powershell.exe",
-                      args=["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                            launch + " " + " ".join(args)])
-    target = project / ".agents" / "skills" / SKILL
-    files = {target / name: data for name, data in documents.items()}
-    for path in files:
-        if path.resolve() != path:
-            raise ValueError(f"Refusing redirected project file: {path}")
-    originals = {path: path.read_bytes() if path.exists() else None for path in files}
-    for path, content in files.items():
-        current = originals[path]
-        if current is not None and current != content:
-            prior = old.get("skill", {}).get(path.relative_to(target).as_posix())
-            if sha256(current).hexdigest() != prior:
-                raise ValueError(f"Local Skill changes found at {path}. Review before setup.")
-    originals[config] = raw
     merged = _merge_config(raw or b"", server, old.get("server"))
+
+    documents = _documents(SOURCE)
+    files = {}
+    originals = {config: raw}
+    if copy_skill:
+        for name, content in documents.items():
+            path = target / name
+            if path.resolve() != path:
+                raise ValueError(f"Refusing redirected Skill file: {path}")
+            current = path.read_bytes() if path.exists() else None
+            if current is not None and current != content:
+                if sha256(current).hexdigest() != old.get("skill", {}).get(name):
+                    raise ValueError(f"Local Skill changes found at {path}. Review before setup.")
+            files[path] = content
+            originals[path] = current
+    else:
+        _check_link(target)
+
     _prepare_environment(root, python)
     result = _verify(python, server)
-    if shared:
-        result["versions"] = dict(zip(("pyflexlab", "pyomnix", "skill_sha256"), versions))
-
-    # Keep machine-specific details outside the distributable Skill.
-    info = dict(project=str(project), base_python=sys.executable, prefix=sys.prefix,
-                server=server, structured_only=structured_only, agent_python=str(python),
-                skill={p.relative_to(target).as_posix(): sha256(v).hexdigest()
-                       for p, v in files.items()})
     for path, original in originals.items():
         if path.resolve() != path or (path.read_bytes() if path.exists() else None) != original:
             raise RuntimeError(f"File changed during setup. Review {path} before retrying.")
-    for path, content in files.items():
-        _replace(path, content)
+    if copy_skill:
+        for path, content in files.items():
+            _replace(path, content)
+    else:
+        _check_link(target)
+        if not target.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                target.symlink_to(SOURCE, target_is_directory=True)
+            except OSError as exc:
+                raise RuntimeError(f"Cannot link Skill at {target}: {exc}. "
+                                   "Enable symlinks or explicitly use --copy-skill.") from exc
+
+    locations = dict(scope=scope, project=str(project) if project else None,
+                     config=str(config), skill_mode="copy" if copy_skill else "link")
+    info = dict(**locations, base_python=sys.executable, prefix=sys.prefix,
+                server=server, structured_only=structured_only, agent_python=str(python),
+                skill={name: sha256(v).hexdigest() for name, v in documents.items()})
     _replace(config, merged)
     _replace(manifest, json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8"))
-    return dict(ok=True, shared=shared, project=str(project), skill=str(target), config=str(config),
-                local_settings=str(manifest), **result)
+    return dict(ok=True, **locations, skill=str(target), local_settings=str(manifest), **result)

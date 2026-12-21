@@ -22,6 +22,7 @@ def project(tmp_path, monkeypatch):
     home = tmp_path / "user"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setenv("PYFLEXLAB_AI_SESSION", "unrelated-session")
     folder = tmp_path / "实验 project"
     folder.mkdir()
@@ -49,52 +50,101 @@ def test_database_selection(database, monkeypatch):
         output_database()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows shared launcher")
-def test_shared_database_setup_and_version_upgrade(database, monkeypatch, capsys):
+@pytest.fixture
+def isolated_setup(project, monkeypatch):
     monkeypatch.setattr(setup, "_prepare_environment", lambda root, python: None)
-    monkeypatch.setattr(setup, "_verify", lambda python, server: {})
-    monkeypatch.setattr(setup, "SOURCE", shutil.copytree(setup.SOURCE, database.parent / "docs"))
-    versions = {"pyflexlab": "2.2", "pyomnix": "1.0"}
-    monkeypatch.setattr(setup.metadata, "version", versions.__getitem__)
-    assert cli.main(["setup", "--shared"]) == 0
+    monkeypatch.setattr(setup, "_verify", lambda python, server: {"checked": True})
+    monkeypatch.setattr(setup, "SOURCE", shutil.copytree(setup.SOURCE, project.parent / "docs"))
+    monkeypatch.chdir(project)
+    return project
+
+
+@pytest.mark.parametrize("scope", ["global", "local"])
+def test_setup_link_and_discovery_paths(isolated_setup, scope, monkeypatch, capsys):
+    project = isolated_setup
+    home = Path.home()
+    # A stale database and a missing database must both be irrelevant.
+    database = project.parent / "database"
+    shared = database / "codex" / ".codex" / "config.toml"
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"malformed shared file")
+    monkeypatch.setenv("PYLAB_DB_OUT", str(database))
+    args = ["setup", "--" + scope]
+    assert cli.main(args) == 0
     report = json.loads(capsys.readouterr().out)
-    assert Path(report["project"]) == database / "codex"
-    config = Path(report["config"])
-    raw = config.read_bytes()
-    assert str(database).encode() not in raw
-    assert b"--shared-version 2.2 1.0 " in raw
-    expected = ["2.2", "1.0", report["versions"]["skill_sha256"]]
-    setup.check_shared_versions(expected)
-    versions["pyomnix"] = "1.1"
-    with pytest.raises(ValueError, match="update-shared"):
-        setup.configure(shared=True)
-    with pytest.raises(ValueError, match="mismatch"):
-        setup.check_shared_versions(expected)
-    assert config.read_bytes() == raw
-    setup.configure(shared=True, update_shared=True)
-    assert b"--shared-version 2.2 1.1 " in config.read_bytes()
-    (setup.SOURCE / "SKILL.md").write_bytes(b"new bundled skill")
-    with pytest.raises(ValueError, match="update-shared"):
-        setup.configure(shared=True)
-    setup.configure(shared=True, update_shared=True)
-    skill = Path(report["skill"]) / "SKILL.md"
-    assert skill.read_bytes() == b"new bundled skill"
-    skill.write_bytes(b"manual change")
-    with pytest.raises(ValueError, match="Local Skill changes"):
-        setup.configure(shared=True, update_shared=True)
-    assert skill.read_bytes() == b"manual change"
-    explicit = database / "independent"
-    explicit.mkdir()
-    assert setup.configure(explicit, shared=True)["project"] == str(explicit)
+    global_install = scope == "global"
+    assert report["scope"] == scope and report["skill_mode"] == "link"
+    assert report["project"] == (None if global_install else str(project))
+    config = (home if global_install else project) / ".codex" / "config.toml"
+    skill = (home / ".codex" if global_install else project / ".agents") / "skills" / setup.SKILL
+    assert Path(report["config"]) == config and Path(report["skill"]) == skill
+    assert skill.is_symlink() and skill.resolve() == setup.SOURCE
+    assert not ((project if global_install else home) / ".codex").exists()
+    assert not (home / ".agents").exists()
+    assert (project / ".agents").exists() != global_install
+    server = tomllib.loads(config.read_text())["mcp_servers"]["pyflexlab"]
+    assert server["args"] == [*setup.FLAGS, "-m", "pyflexlab_ai.mcp", "--on-demand"]
+    assert Path(server["command"]).is_relative_to(home / ".venvs")
+    (setup.SOURCE / "SKILL.md").write_bytes(b"new bundled instructions")
+    assert (skill / "SKILL.md").read_bytes() == b"new bundled instructions"
+    monkeypatch.setenv("PYLAB_DB_OUT", str(database / "missing"))
+    assert cli.main(args if global_install else ["setup"]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assert shared.read_bytes() == b"malformed shared file"
+    with pytest.raises(ValueError, match="redirected"):
+        setup.configure(global_install=global_install, copy_skill=True)
 
 
-def test_shared_mcp_rejects_mismatch_before_start(monkeypatch):
-    pytest.importorskip("mcp", reason="Install the optional ai-mcp extra for stdio tests")
-    from pyflexlab_ai import mcp
+def test_global_copy_and_custom_codex_home(isolated_setup, monkeypatch):
+    base = isolated_setup.parent / "custom"
+    monkeypatch.setenv("CODEX_HOME", str(base))
+    base.mkdir()
+    config = base / "config.toml"
+    other = b'[mcp_servers.other]\ncommand = "other"\n'
+    config.write_bytes(other)
+    report = setup.configure(global_install=True, copy_skill=True, structured_only=True)
+    skill = base / "skills" / setup.SKILL
+    assert report["skill_mode"] == "copy" and not skill.is_symlink()
+    assert config.read_bytes().startswith(other)
+    assert not (Path.home() / ".codex").exists()
+    with pytest.raises(ValueError, match="already exists"):
+        setup.configure(global_install=True)
+    (setup.SOURCE / "SKILL.md").write_bytes(b"changed")
+    assert (skill / "SKILL.md").read_bytes() != b"changed"
+    assert setup.configure(global_install=True, copy_skill=True) == report
+    assert (skill / "SKILL.md").read_bytes() == b"changed"
+    assert b"--structured-only" in config.read_bytes()
 
-    monkeypatch.setattr(mcp, "create_server", lambda **kw: pytest.fail("Server started"))
-    with pytest.raises(ValueError, match="mismatch"):
-        mcp.main(["--on-demand", "--shared-version", "0", "0", "old"])
+
+def test_link_failure_requires_explicit_copy(isolated_setup, monkeypatch):
+    def denied(*args, **kwargs):
+        raise PermissionError("symlinks disabled")
+
+    monkeypatch.setattr(Path, "symlink_to", denied)
+    with pytest.raises(RuntimeError, match="--copy-skill"):
+        setup.configure()
+    assert not (isolated_setup / ".codex").exists()
+    assert not (isolated_setup / ".agents" / "skills" / setup.SKILL).exists()
+    assert cli.main(["setup", "--local", "--copy-skill"]) == 0
+
+
+def test_unrelated_skill_link_is_not_replaced(isolated_setup):
+    link = isolated_setup / ".agents" / "skills" / setup.SKILL
+    link.parent.mkdir(parents=True)
+    link.symlink_to(Path.home(), target_is_directory=True)
+    with pytest.raises(ValueError, match="elsewhere"):
+        setup.configure()
+    assert link.resolve() == Path.home()
+
+
+@pytest.mark.parametrize("args", [["--global", "--local"], ["--global", "--project", "."],
+                                  ["--shared"], ["--update-shared"]])
+def test_setup_rejects_incompatible_options(project, args, monkeypatch):
+    monkeypatch.chdir(project)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["setup", *args])
+    assert error.value.code == 2
+    assert not list(project.iterdir()) and not list(Path.home().iterdir())
 
 
 def test_setup_project_only_and_repeatable(project, monkeypatch, capsys):
@@ -104,7 +154,7 @@ def test_setup_project_only_and_repeatable(project, monkeypatch, capsys):
     config.write_bytes(other)
     monkeypatch.setattr(setup, "_prepare_environment", lambda root, python: None)
     monkeypatch.setattr(setup, "_verify", lambda python, server: {"checked": True})
-    assert cli.main(["setup", "--project", str(project)]) == 0
+    assert cli.main(["setup", "--project", str(project), "--copy-skill"]) == 0
     response = json.loads(capsys.readouterr().out)
     assert response["ok"] and response["checked"]
     manifest = Path(response["local_settings"])
@@ -121,41 +171,26 @@ def test_setup_project_only_and_repeatable(project, monkeypatch, capsys):
     assert server["args"][-1] == "--on-demand"
     assert Path(server["command"]).is_absolute()
     assert b"unrelated-session" not in initial + manifest.read_bytes()
-    assert setup.configure(project) == response
+    assert setup.configure(project, copy_skill=True) == response
     assert config.read_bytes() == initial
-    setup.configure(project, structured_only=True)
+    setup.configure(project, structured_only=True, copy_skill=True)
     assert config.read_bytes().count(b"[mcp_servers.pyflexlab]") == 1
     assert "--structured-only" in config.read_text()
     (skill / "SKILL.md").write_text("my instructions")
     with pytest.raises(ValueError, match="Local Skill changes"):
-        setup.configure(project)
+        setup.configure(project, copy_skill=True)
     assert (skill / "SKILL.md").read_text() == "my instructions"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows shared launcher")
-def test_shared_setup_across_home_directories(project, monkeypatch):
-    monkeypatch.setattr(setup, "_prepare_environment", lambda root, python: None)
-    monkeypatch.setattr(setup, "_verify", lambda python, server: {"checked": True})
-    setup.configure(project)
-    result = setup.configure(project, shared=True)
-    assert result["shared"]
-    config = Path(result["config"])
-    raw = config.read_bytes()
-    entry = tomllib.loads(raw.decode())["mcp_servers"]["pyflexlab"]
-    assert entry["command"] == "powershell.exe"
-    assert "$env:USERPROFILE" in entry["args"][-1]
-    assert str(Path.home()) not in entry["args"][-1]
-    for n in (2, 3):
-        home = project.parent / f"user{n}"
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-        copy = shutil.copytree(project, project.parent / f"other machine {n}")
-        second = setup.configure(copy, shared=n == 2)
-        assert second["shared"] and Path(second["config"]).read_bytes() == raw
-        settings = json.loads(Path(second["local_settings"]).read_bytes())
-        assert Path(settings["agent_python"]).is_relative_to(home)
-        assert settings["project"] == str(copy)
-        assert settings["server"] == entry
-        assert setup.configure(copy) == second
+def test_setup_preserves_preexisting_shared_configuration(isolated_setup):
+    config = isolated_setup / ".codex" / "config.toml"
+    config.parent.mkdir()
+    raw = b'[mcp_servers.pyflexlab]\ncommand = "powershell.exe"\nargs = ["--shared-version 2.2 1.0 old"]\n'
+    config.write_bytes(raw)
+    with pytest.raises(ValueError, match="Conflicting"):
+        setup.configure()
+    assert config.read_bytes() == raw
+    assert not (isolated_setup / ".agents").exists()
 
 
 def test_setup_respects_existing_configuration(project):

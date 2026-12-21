@@ -10,21 +10,26 @@
 
 ### 首次在实验电脑上配置
 
-本节由人工在实验电脑执行。使用已装好 PyFlexLab 和配套 PyOmnix 的 Conda 环境。先激活这个环境，进入准备在 Codex 打开的实验工作目录，执行以下命令。无需项目源码或旧对话。
+人工在每台电脑上激活已安装 PyFlexLab 和配套 PyOmnix 的 Conda 环境。无需项目源码或旧对话。根据使用范围选择一条命令。
 
-```shell
-pyflexlab-ai setup
-```
+| 作用范围 | 命令 | Skill 目录 | MCP 配置 |
+| --- | --- | --- | --- |
+| 当前用户的所有项目 | `pyflexlab-ai setup --global` | `~/.codex/skills/pyflexlab-measure` | `~/.codex/config.toml` |
+| 当前工作目录 | `pyflexlab-ai setup --local` | `./.agents/skills/pyflexlab-measure` | `./.codex/config.toml` |
 
-也可用 `python -m pyflexlab_ai setup --project .` 明确使用当前 Python 和目标目录。首次安装会在用户目录下创建本项目专用虚拟环境，读取 Conda 内已有的库，仅在专用环境中补装可选 MCP 依赖。环境中保存工作目录、解释器及 MCP 配置，不写实验凭据。使用 `--structured-only` 可关闭任意 Python 单元格工具。
+全局模式下，若设置了 `CODEX_HOME`，表中的 `~/.codex` 改为该目录。无需在 Codex 打开家目录。局部模式下，先进入打算在 Codex 中打开的目录。省略范围参数等同于 `--local`，也可用 `python -m pyflexlab_ai setup --project .` 明确指定已有工作目录。一般只需选择一个范围，避免同名 Skill 重复出现或项目 MCP 覆盖全局设置。
+
+默认创建指向已安装库内 Skill 目录的符号链接。同一安装位置的文档随包更新。不要直接编辑链接中的文件，这会改动库内原件。创建链接失败时会报错。如需改为复制，显式执行 `pyflexlab-ai setup --global --copy-skill` 或 `pyflexlab-ai setup --local --copy-skill`。复制模式下，每次升级后都要带上 `--copy-skill` 重跑命令。已有链接和目录不会互相覆盖。
+
+首次配置会在用户目录下创建专用虚拟环境，读取 Conda 内已有的库，仅在专用环境中补装可选 MCP 依赖。默认提供本机 Python Kernel，添加 `--structured-only` 可关闭任意 Python 单元格工具。重跑命令会保留已启用的仅结构化模式。
 
 程序先检查未授权访问会被拒绝，再用临时 SimMeter 验证交接、单点测量、Notebook 归档和关断。成功时报告应包含 `ok=true`、`simulator=SimMeter`、`reading_A=0.001` 和 `output=off`。测试项目会自动清理。自检不会枚举真机，不会替外部运行程序维持实验心跳。
 
-成功后项目的 `.agents/skills/pyflexlab-measure/` 包含本指南和 Agent Skill，`.codex/config.toml` 注册本机解释器与按需接入参数。命令返回的 `local_settings` 指向专用环境中的 `pyflexlab-setup.json`，记录工作目录、原 Python、环境前缀、MCP 启动参数和文档校验值。不要跨电脑同步或提交本机配置。请在同一环境和工作目录重跑命令更新 Skill。若已启用仅结构化模式，重跑默认命令仍保留该限制。
+报告里的 `scope` 表明生效范围，`skill_mode` 为 `link` 或 `copy`，`skill` 和 `config` 指向实际部署位置。专用环境中的 `local_settings` 文件保存解释器、MCP 启动参数和文档校验值，不写实验凭据。请保留该 Conda 环境。
 
 遇到同名手工配置或修改过的 Skill，程序会停止。请比较已有条目并先备份人工改动。若误用了旧版安装包，检查当前环境中的 `python -m pyflexlab_ai --help` 是否列出 `setup`。若 PyOmnix 接口缺失，请先核对控制环境中的配套版本，见[分析要求](#ai-数据检查与绘图)。
 
-核对配置后，在 Codex 打开并信任这个工作目录，启动新会话。可发送以下消息。
+核对配置后，在 Codex 启动新会话。局部模式需打开并信任报告中的 `project`，全局模式可打开任意实验工作目录。可发送以下消息。
 
 > 使用 pyflexlab-measure，阅读操作指南，检查 pyflexlab MCP 能否列出工具。尚未授权，不得接入仪器。告诉我你将怎样保持心跳、核实测量边界，以及如何停止和交还控制权。
 
@@ -32,13 +37,9 @@ pyflexlab-ai setup
 
 ### 多台电脑与文件保护
 
-在 Windows 上共用 OneDrive 时，各机先安装相同版本的 PyFlexLab 和 PyOmnix。激活各自的 Conda 环境后依次执行 `pyflexlab-ai setup --shared`，等一台同步完成再配置下一台。在 Codex 打开并信任返回的 `project` 目录。切换样品只需重新交接。
+多台电脑可以通过 OneDrive 共用实验数据。建议各自在本机执行 `setup --global`，也可以在同步目录外各自选择工作目录执行 `setup --local`。不要同步本机配置、符号链接或授权文件。切换样品只需重新交接。
 
-共享模式自动选择输出数据库下的 `codex` 文件夹，缺少该子目录时会创建。沿用成对的 `PYLAB_LOCAL_SPECIFIC` 和 `PYLAB_OUT_SPECIFIC`，否则查找 `PYLAB_DB_OUT`，再查找带下划线后缀的变量。存在多个不同候选时请明确设置 `PYLAB_DB_OUT`。完全未配置数据库时沿用当前目录。使用 `--project` 可明确指定已有工作目录，例如迁移原单机配置时，在原电脑原目录执行 `pyflexlab-ai setup --shared --project .`。
-
-共享区保存 Skill 和项目配置。启动命令用 Windows PowerShell 在当前用户目录中定位专用解释器，记录两套库的版本和随包 Skill 校验值，不含本机绝对路径。本机虚拟环境和 `pyflexlab-setup.json` 只存在各电脑的用户目录。不要同步授权文件。
-
-Setup 和每次共享 MCP 启动都会核对 PyFlexLab、PyOmnix 版本和随包 Skill 内容。不匹配时停止。先核对同步状态和安装版本。确需升级共享版本或迁移无版本记录的旧共享配置时，在原配置电脑确认升级后执行 `pyflexlab-ai setup --shared --update-shared`。等同步完成，其他电脑更新到相同版本并运行普通 `pyflexlab-ai setup --shared`，重启 MCP。不得由 Agent 自行升级。手改配置或文档有冲突时仍会停止。
+旧共享部署命令和带共享版本参数的启动方式已停用。新命令不会自动选择、更新或清理数据库下的 `codex` 目录。若原工作区内仍有旧项目配置，它可能覆盖用户级 MCP，请改用没有旧配置的工作目录。遇到冲突先由人工核对，不要自行删除。
 
 人工创建 Host 时传入 `project=flow.proj_path`。Agent Kernel 同时保护授权项目和人工端配置的整个输出数据库，包括其他样品、根目录文件和 AI 目录。未配置数据库时仍保护授权项目。读取和创建新文件可直接执行。修改、追加、删除、重命名或替换已有文件，先在对话中列出操作、路径、变更内容和覆盖风险并等待人工明确同意。批量操作逐项列明。详见[文件确认](interactive.md#file-changes)。整项目移除和项目索引管理保留给人工。自动保存本次采集、报告和实验 Notebook 仍由程序正常完成。
 

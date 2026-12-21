@@ -13,11 +13,11 @@ This rule covers the Kernel, CLI, shell, editors, external tools and file organi
 
 ## Connect and plan
 
-For a shared workspace, use the directory reported by setup (normally `codex` under the output database). If startup reports a version mismatch, stop and ask the operator to align installations. Never approve an upgrade yourself. See the [operator guide](references/operator.md#多台电脑与文件保护).
+The operator registers this Skill and MCP per user (`setup --global`) or per workspace (`setup --local`). Open the chosen workspace, not the user home or a special database folder. Check for duplicate registrations if the tools or instructions differ. Never change registration or upgrade packages without approval. See the [operator guide](references/operator.md#多台电脑与文件保护).
 
 For installation, simulation practice, or a human handoff, consult the [operator guide](references/operator.md). The setup self-test uses its own temporary simulator. It never grants access to a real instrument. Leave the operator's initialization, supervised validation, and grant creation to the human. In a new workspace with no grant, check tool discovery, explain the planned heartbeat and stop procedure, then wait.
 
-Use the project PyFlexLab MCP server when available. If it advertises `connect_session`, supply the absolute `session_file` path handed over by the operator once per grant. Wait for that path if absent. Never search for session files, open the file yourself or print credentials. For fixed-session CLI or Python use `PYFLEXLAB_AI_SESSION` or `--session PATH`. Do not load a driver, modify an authorization, use an operator interface, or send raw instrument commands.
+Use the registered PyFlexLab MCP server when available. If it advertises `connect_session`, supply the absolute `session_file` path handed over by the operator once per grant. Wait for that path if absent. Never search for session files, open the file yourself or print credentials. For fixed-session CLI or Python use `PYFLEXLAB_AI_SESSION` or `--session PATH`. Do not load a driver, modify an authorization, use an operator interface, or send raw instrument commands.
 
 1. Call MCP `capabilities` or run `pyflexlab-ai capabilities`. For groups inspect each entry in `instruments`. Check `reads`, `sources`, `recipe`, units, bounds, protection, hold permissions and remaining budgets. Report simulated data as simulated.
 2. Require the external Agent runtime to schedule `heartbeat` independently at group `heartbeat_s` or single-device `limits.heartbeat_s`, including while waiting for results or thinking. Stop that task when the runtime exits. If the runtime cannot provide this, inform the operator before applying output. Never leave an independent heartbeat daemon running.

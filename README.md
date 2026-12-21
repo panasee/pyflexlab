@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-3.1-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-3.1.1-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyMeasure](https://img.shields.io/badge/PyMeasure-0.14.0%2B-orange.svg)](https://github.com/pymeasure/pymeasure)
 [![QCoDeS](https://img.shields.io/badge/QCoDeS-0.47.0%2B-green.svg)](https://github.com/microsoft/Qcodes)
@@ -18,8 +18,9 @@ drivers behind local workflow utilities, while keeping enough low-level control
 for custom condensed-matter and cryogenic measurement scripts.
 
 For operator-authorized multi-instrument Agent control and optional I–V sweeps,
-run `pyflexlab-ai setup` from your experiment workspace after installing the
-library in Conda. See the [simulation and handoff guide](docs/ai.md). Hardware access requires
+install the library in Conda, then run `pyflexlab-ai setup --global` once per
+user or `pyflexlab-ai setup --local` in a specific workspace.
+See the [simulation and handoff guide](docs/ai.md). Hardware access requires
 separate validation for each model and mode.
 
 > **Why PyFlexLab instead of plain QCoDeS/PyMeasure?** PyFlexLab keeps the
@@ -32,7 +33,7 @@ separate validation for each model and mode.
 ## 📋 Table Of Contents
 
 - [✨ Key Features](#-key-features)
-- [🧭 What's New In 3.1](#-whats-new-in-31)
+- [🧭 What's New In 3.1.1](#-whats-new-in-311)
 - [🚀 Installation](#-installation)
 - [⚙️ Environment Setup](#️-environment-setup)
 - [📖 Measurement Workflows](#-measurement-workflows)
@@ -60,7 +61,15 @@ separate validation for each model and mode.
 - 🔌 **Driver bridge**: combine PyMeasure/QCoDeS drivers with lab-specific
   wrappers under a unified local workflow.
 
-## 🧭 What's New In 3.1
+## 🧭 What's New In 3.1.1
+
+Choose `pyflexlab-ai setup --global` for all Codex projects on this computer
+or `pyflexlab-ai setup --local` for the current workspace. Setup links the
+Skill to the installed package by default. Use `--copy-skill` if symlinks
+are unavailable. The shared setup commands have been retired. See the
+[migration and setup guide](docs/ai.md#choose-the-installation-scope).
+
+### Operator panel introduced in 3.1
 
 After loading instruments, call `panel = flow.launch_agent_gui()` to open
 the optional PyQt6 operator panel. Review limits before handing off a single
@@ -97,11 +106,11 @@ fixed, sweep, and vary forms.
 
 ## 🚀 Installation
 
-For 3.1, download the wheel from the [GitHub Release](https://github.com/panasee/pyflexlab/releases/tag/v3.1).
+For 3.1.1, download the wheel from the [GitHub Release](https://github.com/panasee/pyflexlab/releases/tag/v3.1.1).
 Install PyQt6 in the operator environment if you plan to use the panel.
 
 ```bash
-python -m pip install ./pyflexlab-3.1-py3-none-any.whl
+python -m pip install ./pyflexlab-3.1.1-py3-none-any.whl
 ```
 
 Install from a local checkout:

@@ -11,13 +11,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="pyflexlab-ai")
     parser.add_argument("--session", default=os.environ.get("PYFLEXLAB_AI_SESSION"))
     root = parser.add_subparsers(dest="action", required=True)
-    setup = root.add_parser("setup", help="Configure and test this project's Codex integration")
-    setup.add_argument("--project", type=Path, help="Existing workspace (overrides automatic selection)")
+    setup = root.add_parser("setup", help="Configure and test the Codex Skill and MCP server",
+                            allow_abbrev=False)
+    scope = setup.add_mutually_exclusive_group()
+    scope.add_argument("--global", dest="global_install", action="store_true",
+                       help="Register for this user in CODEX_HOME (default: ~/.codex)")
+    scope.add_argument("--local", action="store_true",
+                       help="Register only in the current directory (default)")
+    scope.add_argument("--project", type=Path, help="Register locally in an existing workspace")
+    setup.add_argument("--copy-skill", action="store_true",
+                       help="Copy the bundled Skill instead of creating a directory symlink")
     setup.add_argument("--structured-only", action="store_true", help="Omit Python Kernel tools")
-    setup.add_argument("--shared", action="store_true",
-                       help="Windows shared workspace, defaults to PYLAB_DB_OUT/codex when configured")
-    setup.add_argument("--update-shared", action="store_true",
-                       help="Explicitly approve updating the shared package and Skill versions")
     for name in ("capabilities", "heartbeat", "end-session"):
         root.add_parser(name)
     for name in ("status", "result", "analysis", "stop"):
@@ -51,7 +55,7 @@ def main(argv=None):
 
         try:
             report = configure(data["project"], structured_only=data["structured_only"],
-                               shared=data["shared"], update_shared=data["update_shared"])
+                               global_install=data["global_install"], copy_skill=data["copy_skill"])
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         print(json.dumps(report, ensure_ascii=False, indent=2))
