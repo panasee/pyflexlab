@@ -36,20 +36,12 @@ def initialize_with_templates():
 
     templates_dir = Path(__file__).parent / "templates"
 
-    for template_file in templates_dir.glob("**/*"):
-        if template_file.is_file():
-            # Calculate relative path from templates directory
-            rel_path = template_file.relative_to(templates_dir)
-            target_path = local_db_dir / rel_path
-
-            # Create parent directories if needed
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Copy only if the file doesn't exist
-            if not target_path.exists():
-                shutil.copy2(template_file, target_path)
-                logger.info(f"Copied template: {rel_path}")
-            else:
-                logger.warning(
-                    f"Skipped existing template: {rel_path} already exists at {target_path}; not overwriting local file."
-                )
+    for name in ("assist_measure.ipynb", "assist_post.ipynb", "measure_types.json"):
+        target_path = local_db_dir / name
+        if not target_path.exists():
+            shutil.copy2(templates_dir / name, target_path)
+            logger.info(f"Copied template: {name}")
+        else:
+            logger.warning(
+                f"Skipped existing template: {name} already exists at {target_path}; not overwriting local file."
+            )

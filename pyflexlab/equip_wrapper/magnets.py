@@ -59,7 +59,7 @@ class WrapperIPS(Magnet):
 
     def __init__(
         self,
-        address: str = "TCPIP0::10.97.24.237::7020::SOCKET",
+        address: str = "TCPIP0::10.0.0.0::7020::SOCKET",
         if_print: bool = False,
         limit_sphere: float = 11,
     ) -> None:

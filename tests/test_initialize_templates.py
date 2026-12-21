@@ -16,6 +16,9 @@ def test_initialize_with_templates_warns_and_skips_existing_local_file(monkeypat
 
     pyflexlab.initialize_with_templates()
 
+    assert {f.name for f in tmp_path.iterdir()} == {
+        "assist_measure.ipynb", "assist_post.ipynb", "measure_types.json",
+    }
     assert existing_notebook.read_text(encoding="utf-8") == "private local notebook"
     assert any(
         "Skipped existing template: assist_measure.ipynb" in warning

@@ -252,7 +252,7 @@ class MeasureManager(FileOrganizer):
 
     def load_mercury_ips(
         self,
-        address: str = "TCPIP0::10.97.24.237::7020::SOCKET",
+        address: str = "TCPIP0::10.0.0.0::7020::SOCKET",
         if_print: bool = False,
         limit_sphere: float = 11,
     ) -> None:
@@ -276,7 +276,7 @@ class MeasureManager(FileOrganizer):
 
     def load_mercury_itc(
         self,
-        address: str = "TCPIP0::10.101.28.24::7020::SOCKET",
+        address: str = "TCPIP0::10.0.0.0::7020::SOCKET",
         cache_length: int = 60,
         var_crit: float = 5e-4,
         **kwargs,

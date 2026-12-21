@@ -409,7 +409,7 @@ class ITCMercury(ITC):
 
     def __init__(
         self,
-        address="TCPIP0::10.97.27.13::7020::SOCKET",
+        address="TCPIP0::10.0.0.0::7020::SOCKET",
         *,
         cache_length: int = 60,
         var_crit: float = 5e-4,

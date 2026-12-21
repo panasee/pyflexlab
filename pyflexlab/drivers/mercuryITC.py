@@ -37,7 +37,7 @@ class MercuryITC(VisaInstrument):
     def __init__(
         self,
         name="MercuryITC",
-        address="TCPIP0::10.97.27.13::7020::SOCKET",
+        address="TCPIP0::10.0.0.0::7020::SOCKET",
         probe_temp_addr="DEV:DB8.T1:TEMP",
         probe_heater_addr="DEV:DB3.H1:HTR",
         pressure_addr="DEV:DB5.P1:PRES",
