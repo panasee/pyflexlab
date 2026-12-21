@@ -6,7 +6,8 @@ build-backend = "setuptools.build_meta"
 cache_dir = "~/.cache/pyflexlab/pytest"
 
 [tool.setuptools.packages.find]
-exclude = ["tests"]
+include = ["pyflexlab", "pyflexlab.*", "pyflexlab_ai", "pyflexlab_ai.*"]
+namespaces = false
 
 [project]
 name = "pyflexlab"
@@ -48,6 +49,7 @@ dependencies = [
 gui = ["PyQt6", "PyQt6-WebEngine"]
 
 [project.scripts]
+pyflexlab-ai = "pyflexlab_ai.cli:main"
 gui_measure = "pyflexlab.gui:main"
 gui_recipe_builder = "pyflexlab.recipe_builder_gui:main"
 
