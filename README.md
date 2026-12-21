@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-3.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-3.1-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyMeasure](https://img.shields.io/badge/PyMeasure-0.14.0%2B-orange.svg)](https://github.com/pymeasure/pymeasure)
 [![QCoDeS](https://img.shields.io/badge/QCoDeS-0.47.0%2B-green.svg)](https://github.com/microsoft/Qcodes)
@@ -32,7 +32,7 @@ separate validation for each model and mode.
 ## 📋 Table Of Contents
 
 - [✨ Key Features](#-key-features)
-- [🧭 What's New In 3.0](#-whats-new-in-30)
+- [🧭 What's New In 3.1](#-whats-new-in-31)
 - [🚀 Installation](#-installation)
 - [⚙️ Environment Setup](#️-environment-setup)
 - [📖 Measurement Workflows](#-measurement-workflows)
@@ -60,7 +60,16 @@ separate validation for each model and mode.
 - 🔌 **Driver bridge**: combine PyMeasure/QCoDeS drivers with lab-specific
   wrappers under a unified local workflow.
 
-## 🧭 What's New In 3.0
+## 🧭 What's New In 3.1
+
+After loading instruments, call `panel = flow.launch_agent_gui()` to open
+the optional PyQt6 operator panel. Review limits before handing off a single
+instrument or a group, monitor heartbeats and output states, and reclaim
+control from the window. Keep the original Python process running.
+For physical instruments, supply existing validation records from Python.
+See the [operator panel guide](docs/ai.md#operator-panel).
+
+### Agent workflows introduced in 3.0
 
 PyFlexLab 3.0 requires PyOmnix 2.0 or later. The optional Agent workflow
 supports operator-authorized measurements, interactive Python sessions,
@@ -87,6 +96,13 @@ The current template also supports external `T`, `B`, and `Theta` controls in
 fixed, sweep, and vary forms.
 
 ## 🚀 Installation
+
+For 3.1, download the wheel from the [GitHub Release](https://github.com/panasee/pyflexlab/releases/tag/v3.1).
+Install PyQt6 in the operator environment if you plan to use the panel.
+
+```bash
+python -m pip install ./pyflexlab-3.1-py3-none-any.whl
+```
 
 Install from a local checkout:
 

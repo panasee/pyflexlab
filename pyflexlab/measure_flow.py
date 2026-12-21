@@ -171,6 +171,22 @@ class MeasureFlow(LegacyMeasureFlow):
     methods that build a `MeasurementRecipe` and pass it to `run_recipe`.
     """
 
+    def launch_agent_gui(self, *, acceptance=None, unsupported=None):
+        """Open the operator panel for loaded instruments. Keep this process alive.
+
+        Pass existing validation references keyed by (model, capability).
+        Unsupported trip-query evidence uses (model, mode) keys. Reopening
+        returns the same live panel. Close it before changing evidence.
+        """
+        from .ai.panel import AgentPanel
+
+        panel = getattr(self, "_agent_panel", None)
+        if panel is not None and panel.is_open:
+            panel.check_records(acceptance, unsupported)
+            return panel
+        self._agent_panel = AgentPanel(self, acceptance, unsupported)
+        return self._agent_panel
+
     @staticmethod
     def pulse_columns(
         *, value_col: str = "I_read", setting_columns: Sequence[str] = (),

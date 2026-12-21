@@ -42,6 +42,16 @@ Start with the [pyflexlab-measure Skill](../pyflexlab/ai/skills/pyflexlab-measur
 An operator must authorize each new experiment and provide the session file
 path to the agent. Setup alone grants no access to instruments.
 
+## Operator panel
+
+With PyQt6 installed in the operator environment, call
+`panel = flow.launch_agent_gui()` after loading the instruments into the
+existing `MeasureFlow`. The separate window uses the existing Python process
+for instrument access. Keep that process running. For physical instruments
+pass the operator's existing validation references via `acceptance`.
+See the [panel and handoff instructions](../pyflexlab/ai/skills/pyflexlab-measure/references/operator.md#仪器授权面板).
+The external agent runtime must still supply its own heartbeat.
+
 ## Operator references
 
 Setup copies the [operator guide](../pyflexlab/ai/skills/pyflexlab-measure/references/operator.md) into

@@ -43,6 +43,7 @@ class Session:
         if group:
             self.smu.bus = group.buses.setdefault(id(bus_for(meter)), RLock())
         self.last_beat = monotonic()
+        self._received_beat = False
         ready = Future()
         self.worker = Thread(target=self._worker, args=(ready, serve), daemon=True)
         self.worker.start()
@@ -69,7 +70,9 @@ class Session:
     def status(self):
         active = self.active
         return dict(reason=self.reason, closed=self.closed.is_set(), alerts=self.alerts.copy(),
-                    output=self.smu.output, run=active.id if active else None)
+                    output=self.smu.output, run=active.id if active else None,
+                    points=len(active.rows) if active else 0,
+                    heartbeat_age_s=monotonic() - self.last_beat if self._received_beat else None)
 
     def result(self, run_id):
         result = self.runs[run_id].result()
@@ -278,6 +281,7 @@ class Session:
                     fields(data)
                     if action == "heartbeat":
                         self.last_beat = monotonic()
+                        self._received_beat = True
                     elif action == "end-session":
                         self._revoke("end_session")
                     else:
