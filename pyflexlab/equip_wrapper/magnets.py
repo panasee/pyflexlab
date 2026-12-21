@@ -12,6 +12,7 @@ from pyomnix.omnix_logger import get_logger
 from pyomnix.utils import print_progress_bar, SWITCH_DICT, convert_unit
 
 from ..drivers.MercuryiPS_VISA import OxfordMercuryiPS
+from .._ownership import guarded_meter
 
 logger = get_logger(__name__)
 
@@ -52,6 +53,7 @@ class Magnet(ABC):
         return abs(self.field - self.field_set) < tolerance
 
 
+@guarded_meter
 class WrapperIPS(Magnet):
     """
     Wrapper for MercuryIPS (only z axis magnetic field is considered)

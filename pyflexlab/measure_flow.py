@@ -32,6 +32,7 @@ from pyomnix.data_process import DataManipulator
 from pyomnix.omnix_logger import get_logger
 from pyomnix.utils import combined_generator_list, convert_unit
 
+from pyflexlab._ownership import guard_recipe
 from pyflexlab.equip_wrapper import Meter, SourceMeter, WrapperSR830, WrapperSR860
 from pyflexlab.constants import _validate_nonnegative
 from pyflexlab.measure_manager import ReadWindow, ScanPlan
@@ -620,6 +621,7 @@ class MeasureFlow(LegacyMeasureFlow):
                 yield (step.cycle_id, pulse_id, sample_id, "read", step.value,
                        step.width_s, read_bias, now - start, now - pulse_end, value, *settings)
 
+    @guard_recipe
     def prepare_recipe(self, recipe: MeasurementRecipe) -> dict[str, Any]:
         """Create the measure dictionary for a recipe."""
         if recipe.record_source is not None:
@@ -651,6 +653,7 @@ class MeasureFlow(LegacyMeasureFlow):
             **measure_kwargs,
         )
 
+    @guard_recipe
     def run_recipe(self, recipe: MeasurementRecipe) -> dict[str, Any]:
         """
         Execute a measurement recipe end-to-end.

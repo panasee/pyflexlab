@@ -2,6 +2,7 @@ from typing import Literal
 import threading
 import numpy as np
 import time
+from .._ownership import guarded_meter
 from . import ACSourceMeter, DCSourceMeter, ITC, Magnet
 from pyomnix.omnix_logger import get_logger
 from pyomnix.utils.math import SWITCH_DICT
@@ -10,6 +11,7 @@ from pyomnix.utils import CacheArray, convert_unit, print_progress_bar
 logger = get_logger(__name__)
 
 
+@guarded_meter
 class SimMeter(ACSourceMeter, DCSourceMeter):
     """Offline source and reader. A model returns a DC scalar or AC (X, Y).
 
@@ -216,6 +218,7 @@ class SimMeter(ACSourceMeter, DCSourceMeter):
         self.output_switch(False)
 
 
+@guarded_meter
 class SimITC(ITC):
     """Use instant=True for synchronous, zero-delay temperature steps."""
 
@@ -297,6 +300,7 @@ class SimITC(ITC):
         pass
 
 
+@guarded_meter
 class SimMag(Magnet):
     """Use instant=True for synchronous, zero-delay field steps."""
 

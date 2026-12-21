@@ -10,6 +10,7 @@ from typing import Callable, Optional
 from pathlib import Path
 import ctypes
 from .. import constants
+from .._ownership import guarded_meter
 from pyomnix.utils import print_progress_bar
 
 
@@ -28,6 +29,7 @@ def avoid_running(method):
     return wrapper
 
 
+@guarded_meter
 class RotatorProbe:
     # currently only one axis is used, so all methods are for one axis (axis_num: 1)
     def __init__(self, *, port: Optional[int] = None):

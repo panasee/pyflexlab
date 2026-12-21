@@ -10,6 +10,7 @@ from pyomnix.omnix_logger import get_logger
 from pyomnix.utils import convert_unit, print_progress_bar, CacheArray
 
 from ..drivers.mercuryITC import MercuryITC
+from .._ownership import guarded_meter
 
 logger = get_logger(__name__)
 
@@ -239,6 +240,7 @@ class ITC(ABC):
         ) + delta_lowt
 
 
+@guarded_meter
 class ITCLakeshore(ITC):
     def __init__(
         self,
@@ -400,6 +402,7 @@ class ITCLakeshore(ITC):
             return "VARYING"
 
 
+@guarded_meter
 class ITCMercury(ITC):
     """
     Variable Params:
@@ -570,6 +573,7 @@ class ITCMercury(ITC):
                 self.set_flow(1.5)
 
 
+@guarded_meter
 class ITCs(ITC):
     """Represents the ITC503 Temperature Controllers and provides a high-level interface for interacting with the instruments.
 

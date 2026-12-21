@@ -48,6 +48,7 @@ from qcodes.instrument import find_or_create_instrument
 from pyomnix.omnix_logger import get_logger
 from pyomnix.utils import convert_unit, print_progress_bar, SWITCH_DICT
 
+from .._ownership import guarded_meter
 from ..drivers.Keithley_6430 import Keithley_6430
 from ..drivers.keithley6221 import Keithley6221
 from ..drivers.keysight_b2902b import Keysight_B2902B, KeysightB2902BChannel
@@ -395,6 +396,7 @@ class LockinSourceMeter(ACSourceMeter):
             self.sense_delay("volt")
             time.sleep(1)
 
+@guarded_meter
 class Wrapper6221(ACSourceMeter, DCSourceMeter):
     """
     Flow:
@@ -911,6 +913,7 @@ class Wrapper6221(ACSourceMeter, DCSourceMeter):
         self.meter.shutdown()
 
 
+@guarded_meter
 class Wrapper2182(Meter):
     """
     Flow:
@@ -1061,6 +1064,7 @@ class Wrapper6500(Meter):
                 return self.meter.frequency
 
 
+@guarded_meter
 class WrapperSR830(LockinSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::8::INSTR", reset=True):
         super().__init__()
@@ -1306,6 +1310,7 @@ class WrapperSR830(LockinSourceMeter):
             self.output_switch("off")
 
 
+@guarded_meter
 class WrapperSR830Aux(DCSourceMeter):
     """
     Virtual DC voltage source/sense wrapper for one SR830 AUX OUT/IN pair.
@@ -1485,6 +1490,7 @@ class WrapperSR830Aux(DCSourceMeter):
             self.output_switch("off")
 
 
+@guarded_meter
 class WrapperSR860(LockinSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::4::INSTR", reset=True):
         super().__init__()
@@ -1762,6 +1768,7 @@ class WrapperSR860(LockinSourceMeter):
             self.output_switch("off")
 
 
+@guarded_meter
 class WrapperSR860Aux(DCSourceMeter):
     """
     Virtual DC voltage source/sense wrapper for one SR830 AUX OUT/IN pair.
@@ -1939,6 +1946,9 @@ class WrapperSR860Aux(DCSourceMeter):
     def shutdown(self):
         if self.info_dict["output_status"]:
             self.output_switch("off")
+
+
+@guarded_meter
 class Wrapper6430(DCSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::26::INSTR"):
         super().__init__()
@@ -2228,6 +2238,7 @@ class Wrapper6430(DCSourceMeter):
         self.output_switch("off")
 
 
+@guarded_meter
 class WrapperB2902Bchannel(DCSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::25::INSTR", channel: int | str = 1):
         super().__init__()
@@ -2522,6 +2533,7 @@ class WrapperB2902Bchannel(DCSourceMeter):
         self.output_switch("off")
 
 
+@guarded_meter
 class Wrapper2400(DCSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::24::INSTR"):
         super().__init__()
@@ -2805,6 +2817,7 @@ class Wrapper2400(DCSourceMeter):
         self.output_switch("off")
 
 
+@guarded_meter
 class Wrapper2450(DCSourceMeter):
     ##TODO: not tested yet
     def __init__(self, GPIB: str = "GPIB0::18::INSTR"):

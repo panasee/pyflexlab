@@ -29,6 +29,7 @@ from pyomnix.utils import (
     time_generator,
 )
 from pyomnix.omnix_logger import get_logger
+from pyflexlab._ownership import guard_inputs, guard_load
 from pyflexlab.file_organizer import print_help_if_needed, FastCSVWriter, FileOrganizer
 from pyflexlab.constants import SafePath, BoundedCounter, StableReadings, _validate_nonnegative
 from pyflexlab.drivers.probe_rotator import RotatorProbe
@@ -183,6 +184,7 @@ class MeasureManager(FileOrganizer):
         """
         return self._out_database_dir_proj
 
+    @guard_load
     def load_meter(
         self,
         meter_no: Literal[
@@ -1230,6 +1232,7 @@ class MeasureManager(FileOrganizer):
             logger.info(f"Finalized CSV writing: {writer.get_record_count()} records written")
 
     @print_help_if_needed
+    @guard_inputs
     def get_measure_dict(
         self,
         measure_mods: tuple[str],
@@ -1731,6 +1734,7 @@ class MeasureManager(FileOrganizer):
             ),
         }
 
+    @guard_inputs
     def watch_sense(
         self,
         sense_mods: tuple[str],

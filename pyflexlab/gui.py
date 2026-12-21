@@ -19,6 +19,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     QtWebEngineWidgets = None
 
+from pyflexlab._ownership import InstrumentBusy
 from pyflexlab.measure_flow import MeasureFlow
 
 
@@ -1811,6 +1812,13 @@ class MeasureFlowGui(QtWidgets.QMainWindow):
 
     def _handle_error(self, method_name: str, exc: Exception, log_file: str) -> None:
         """Handle measurement errors with detailed dialog and auto-recovery."""
+        if isinstance(exc, InstrumentBusy):
+            self._append_log(str(exc))
+            self._status_label.setText(str(exc))
+            self._run_button.setEnabled(True)
+            self._stop_button.setEnabled(False)
+            self._active_thread = None
+            return
         try:
             logging.getLogger(__name__).exception(
                 "Measurement '%s' encountered an error.", method_name

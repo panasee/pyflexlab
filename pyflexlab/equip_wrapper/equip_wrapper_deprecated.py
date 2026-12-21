@@ -53,6 +53,7 @@ from pyomnix.utils import convert_unit, print_progress_bar, SWITCH_DICT, CacheAr
 
 from ..drivers.MercuryiPS_VISA import OxfordMercuryiPS
 from ..drivers.mercuryITC import MercuryITC
+from .._ownership import guarded_meter
 from ..drivers.Keithley_6430 import Keithley_6430
 from ..drivers.keithley6221 import Keithley6221
 from ..drivers.keysight_b2902b import Keysight_B2902B, KeysightB2902BChannel
@@ -1067,6 +1068,7 @@ class WrapperSR860(ACSourceMeter):
             self.output_switch("off")
 
 
+@guarded_meter
 class Wrapper6430(DCSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::26::INSTR"):
         super().__init__()
@@ -1431,6 +1433,7 @@ class WrapperB2902Bchannel(DCSourceMeter):
         self.output_switch("off")
 
 
+@guarded_meter
 class Wrapper2400(DCSourceMeter):
     def __init__(self, GPIB: str = "GPIB0::24::INSTR"):
         super().__init__()
@@ -1588,6 +1591,7 @@ class Wrapper2400(DCSourceMeter):
         self.output_switch("off")
 
 
+@guarded_meter
 class Wrapper2450(DCSourceMeter):
     ##TODO: not tested yet
     def __init__(self, GPIB: str = "GPIB0::18::INSTR"):
