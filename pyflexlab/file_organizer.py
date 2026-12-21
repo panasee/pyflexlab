@@ -6,6 +6,7 @@ This file should be called when create new files or directories
 """
 
 import os
+import sys
 import atexit
 import platform
 import csv
@@ -719,6 +720,8 @@ class FileOrganizer:
     @staticmethod
     def del_proj(proj_name: str) -> None:
         """To delete a project from the project record file."""
+        # An Agent Kernel can refuse before the shared index is changed.
+        sys.audit("pyflexlab.del_proj", proj_name)
         del FileOrganizer.proj_rec_json[proj_name]
         FileOrganizer._sync_json("proj_rec")
         # move the project folder to the trash bin

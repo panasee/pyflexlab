@@ -47,9 +47,11 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = ["PyQt6", "PyQt6-WebEngine"]
+ai-mcp = ["mcp>=1.12,<2"]
 
 [project.scripts]
 pyflexlab-ai = "pyflexlab_ai.cli:main"
+pyflexlab-ai-mcp = "pyflexlab_ai.mcp:main"
 gui_measure = "pyflexlab.gui:main"
 gui_recipe_builder = "pyflexlab.recipe_builder_gui:main"
 
