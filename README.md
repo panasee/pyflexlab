@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-2.1-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-3.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyMeasure](https://img.shields.io/badge/PyMeasure-0.14.0%2B-orange.svg)](https://github.com/pymeasure/pymeasure)
 [![QCoDeS](https://img.shields.io/badge/QCoDeS-0.47.0%2B-green.svg)](https://github.com/microsoft/Qcodes)
@@ -17,6 +17,11 @@ data recording, live plotting, and post-processing. It wraps PyMeasure/QCoDeS
 drivers behind local workflow utilities, while keeping enough low-level control
 for custom condensed-matter and cryogenic measurement scripts.
 
+For operator-authorized multi-instrument Agent control and optional I–V sweeps,
+run `pyflexlab-ai setup` from your experiment workspace after installing the
+library in Conda. See the [simulation and handoff guide](docs/ai.md). Hardware access requires
+separate validation for each model and mode.
+
 > **Why PyFlexLab instead of plain QCoDeS/PyMeasure?** PyFlexLab keeps the
 > direct-control feel of low-level instrument work, while adding local
 > conventions for file organization, measurement recipes, live plotting, and
@@ -27,7 +32,7 @@ for custom condensed-matter and cryogenic measurement scripts.
 ## 📋 Table Of Contents
 
 - [✨ Key Features](#-key-features)
-- [🧭 What's New In 2.1](#-whats-new-in-21)
+- [🧭 What's New In 3.0](#-whats-new-in-30)
 - [🚀 Installation](#-installation)
 - [⚙️ Environment Setup](#️-environment-setup)
 - [📖 Measurement Workflows](#-measurement-workflows)
@@ -55,7 +60,17 @@ for custom condensed-matter and cryogenic measurement scripts.
 - 🔌 **Driver bridge**: combine PyMeasure/QCoDeS drivers with lab-specific
   wrappers under a unified local workflow.
 
-## 🧭 What's New In 2.1
+## 🧭 What's New In 3.0
+
+PyFlexLab 3.0 requires PyOmnix 2.0 or later. The optional Agent workflow
+supports operator-authorized measurements, interactive Python sessions,
+background acquisition and automatic experiment notebooks. See the
+[operator guide](docs/ai.md) for setup and simulation.
+
+For Mercury iPS and Mercury ITC connections, pass the actual VISA address
+explicitly. The default host `10.0.0.0` is a placeholder.
+
+### Recipe workflows introduced in 2.1
 
 Version 2.1 marks the first recipe-based measurement workflow in this project.
 Legacy `MeasureFlow.measure_*_legacy` methods are still available, but new
