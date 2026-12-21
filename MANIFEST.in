@@ -1,0 +1,14 @@
+# Drop cached SOURCES.txt entries before selecting release inputs.
+global-exclude *
+include LICENSE MANIFEST.in README.md pyproject.toml setup.py
+include pyflexlab.egg-info/PKG-INFO pyflexlab.egg-info/*.txt
+include docs/ai.md
+recursive-include pyflexlab *.py
+recursive-include pyflexlab_ai *.py
+include pyflexlab/pltconfig/rand_color.json
+include pyflexlab/templates/assist_measure.ipynb pyflexlab/templates/assist_post.ipynb pyflexlab/templates/measure_types.json
+include pyflexlab/ai/skills/pyflexlab-measure/SKILL.md
+include pyflexlab/ai/skills/pyflexlab-measure/references/capture.md
+include pyflexlab/ai/skills/pyflexlab-measure/references/instruments.md
+include pyflexlab/ai/skills/pyflexlab-measure/references/interactive.md
+include pyflexlab/ai/skills/pyflexlab-measure/references/operator.md

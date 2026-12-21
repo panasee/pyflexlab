@@ -9,6 +9,9 @@ __pycache__/
 # benchmarks
 benchmarks/
 
+# Local Codex registration includes the machine's interpreter path.
+/.codex/config.toml
+
 # Distribution / packaging
 .Python
 build/

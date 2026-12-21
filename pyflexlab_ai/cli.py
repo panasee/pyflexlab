@@ -11,6 +11,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="pyflexlab-ai")
     parser.add_argument("--session", default=os.environ.get("PYFLEXLAB_AI_SESSION"))
     root = parser.add_subparsers(dest="action", required=True)
+    setup = root.add_parser("setup", help="Configure and test this project's Codex integration")
+    setup.add_argument("--project", type=Path, help="Existing workspace (overrides automatic selection)")
+    setup.add_argument("--structured-only", action="store_true", help="Omit Python Kernel tools")
+    setup.add_argument("--shared", action="store_true",
+                       help="Windows shared workspace, defaults to PYLAB_DB_OUT/codex when configured")
+    setup.add_argument("--update-shared", action="store_true",
+                       help="Explicitly approve updating the shared package and Skill versions")
     for name in ("capabilities", "heartbeat", "end-session"):
         root.add_parser(name)
     for name in ("status", "result", "analysis", "stop"):
@@ -39,6 +46,16 @@ def main(argv=None):
             cmd.add_argument("quantity", choices=("volt", "curr", "lockin", "temperature", "field", "angle"))
         cmd.add_argument("--request-id", required=name in ("begin", "ramp", "source", "sample-at", "sense"))
     data = vars(parser.parse_args(argv))
+    if data["action"] == "setup":
+        from .setup import configure
+
+        try:
+            report = configure(data["project"], structured_only=data["structured_only"],
+                               shared=data["shared"], update_shared=data["update_shared"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     path = data.pop("session")
     if not path:
         parser.error("Provide --session or PYFLEXLAB_AI_SESSION")

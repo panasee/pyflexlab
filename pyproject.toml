@@ -13,7 +13,7 @@ namespaces = false
 name = "pyflexlab"
 version = "2.2"
 description = "Integrated Tools for Electronic, Cryogenic and Magnetic Measurements"
-authors = [{name="Dongkai", email="dongkai001@e.ntu.edu.sg"}]
+authors = [{name="Dongkai"}]
 readme = "README.md"
 license = "MIT"
 urls = { Homepage = "https://github.com/panasee/pyflexlab" }
@@ -56,10 +56,17 @@ gui_measure = "pyflexlab.gui:main"
 gui_recipe_builder = "pyflexlab.recipe_builder_gui:main"
 
 [tool.setuptools]
-include-package-data = true
+include-package-data = false
 
 [tool.setuptools.package-data]
 pyflexlab = [
+  "ai/skills/pyflexlab-measure/SKILL.md",
+  "ai/skills/pyflexlab-measure/references/capture.md",
+  "ai/skills/pyflexlab-measure/references/instruments.md",
+  "ai/skills/pyflexlab-measure/references/interactive.md",
+  "ai/skills/pyflexlab-measure/references/operator.md",
   "pltconfig/rand_color.json",
-  "templates/**/*"
+  "templates/assist_measure.ipynb",
+  "templates/assist_post.ipynb",
+  "templates/measure_types.json"
 ]
