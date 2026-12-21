@@ -1,6 +1,12 @@
+import os
 from types import SimpleNamespace
 
 import pytest
+
+# PyOmnix initializes its logger when test modules import PyFlexLab.
+os.environ.setdefault("PYOMNIX_DISABLE_FILE_LOG", "1")
+# CLI and Jupyter subprocesses do not inherit the parent's -B flag.
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 
 @pytest.fixture

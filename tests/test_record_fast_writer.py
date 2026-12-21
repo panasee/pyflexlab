@@ -1,8 +1,8 @@
 import datetime
 import json
-import shutil
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pyflexlab.file_organizer import FileOrganizer
 from pyflexlab.measure_manager import MeasureManager
@@ -11,9 +11,7 @@ from pyflexlab.measure_manager import MeasureManager
 class RecordFastWriterTest(unittest.TestCase):
     def setUp(self):
         self.repo_root = Path(__file__).resolve().parents[1]
-        self.tmp_root = self.repo_root / ".test_tmp_record_fast_writer"
-        if self.tmp_root.exists():
-            shutil.rmtree(self.tmp_root)
+        self.tmp_root = Path(self.enterContext(TemporaryDirectory(prefix="pfl-writer-")))
 
         self.local_db = self.repo_root / "pyflexlab" / "templates"
         self.out_db = self.tmp_root / "out"
@@ -61,8 +59,6 @@ class RecordFastWriterTest(unittest.TestCase):
         FileOrganizer._trash_dir = self._old_trash_dir
         FileOrganizer.measure_types_json = self._old_measure_types
         FileOrganizer.proj_rec_json = self._old_proj_rec
-        if self.tmp_root.exists():
-            shutil.rmtree(self.tmp_root)
 
     def test_fast_record_init_overwrites_existing_csv(self):
         args = (
