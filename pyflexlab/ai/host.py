@@ -52,7 +52,7 @@ def _serve(session):
 class Host:
     """Create only in the process holding the initialized wrapper.
 
-    acceptance maps (model, mode) to an operator's existing validation record.
+    acceptance is optional. Legacy 6221 AC waveform lists still restrict the grant.
     unsupported maps a mode to evidence that trip status cannot be queried.
     Neither is supplied through the Agent transport.
     """
@@ -73,15 +73,11 @@ class Host:
 
     def _config(self, limits, supervised):
         require(type(supervised) is bool, "invalid_supervised")
-        evidence = self._acceptance.copy()
-        if supervised:
-            for mode in ("volt", "curr"):
-                evidence[self._model, mode] = "operator-only validation"
         if type(self._instrument) in PROFILES:
             require(not self._unsupported, "unsupported_exception")
-            config = profile(self._instrument, limits, evidence, supervised)
+            config = profile(self._instrument, limits, self._acceptance)
         else:
-            config = policy(limits, self._instrument.safe_step, self._model, evidence,
+            config = policy(limits, self._instrument.safe_step, self._model, self._acceptance,
                             self._unsupported)
         resource = getattr(self._instrument, "_pylab_resource", None)
         addresses = [resource] if resource else list(getattr(self._instrument, "_pylab_addresses", ()))

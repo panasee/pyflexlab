@@ -148,10 +148,15 @@ class MeasureManager(FileOrganizer):
     During the measurement, the data will be recorded in self.df_cache, which will be overwritten after each measurement
     """
 
+    _record_only = False
+
     def __init__(self, proj_name: str, *, connect_visa: bool = True, **kwargs) -> None:
         """Note that the FileOrganizer.out_database_init method should be called to assign the correct path to the
         out_database attribute. This method should be called before the MeasureManager object is created."""
         super().__init__(proj_name, **kwargs)  # Call the constructor of the parent class
+        self._init_measurement(connect_visa=connect_visa)
+
+    def _init_measurement(self, *, connect_visa: bool) -> None:
         self.meter_wrapper_dict = {
             "6430": Wrapper6430,
             "2182": Wrapper2182,
@@ -1129,12 +1134,18 @@ class MeasureManager(FileOrganizer):
 
         data_df = pd.DataFrame(columns=columns_lst)
         
+        # Agent recordings create and hold one exclusive handle. Reopening the
+        # path for append would require consent to modify an existing file.
+        if self._record_only:
+            overwrite = False
+            if self._csv_fast_writer is not None:
+                raise RuntimeError("Finish the active Agent recording first")
         # Claim a new file before disturbing an existing recording. The exclusive
         # open is the authoritative check, including concurrent file creation.
         if not overwrite and file_path.exists():
             logger.raise_error(f"Recording file already exists: {file_path}", FileExistsError, include_traceback=False)
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        if not overwrite:
+        if not overwrite and not self._record_only:
             try:
                 with file_path.open("x", encoding="utf-8"):
                     pass
@@ -1151,7 +1162,7 @@ class MeasureManager(FileOrganizer):
                 logger.warning(f"{file_path} has been backed up to {bak_path}")
             with file_path.open("w", encoding="utf-8"):
                 pass
-        if measure_mods:
+        if measure_mods and not self._record_only:
             self.add_measurement(*measure_mods)
         logger.info(f"Filename is: {file_path.name}")
 
@@ -1166,11 +1177,12 @@ class MeasureManager(FileOrganizer):
                 flush_interval=flush_interval,
                 force_sync=True,  # Ensure non-volatile storage
                 numeric_format=numeric_format,
+                exclusive=self._record_only,
             )
             self._csv_fast_writer.write_rows(columns_lst)
         else:
             data_df.to_csv(
-                file_path, sep=",", index=False, float_format="%.12f"
+                file_path, sep=",", index=False, float_format="%.12f", mode="x" if self._record_only else "w"
             )
             self._csv_fast_writer = None
             self.df_cache = data_df

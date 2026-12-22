@@ -46,7 +46,7 @@ def _describe(name, device):
 
 
 class _Controller:
-    """Only this side can construct a Host or supply operator validation records."""
+    """Only this side can construct a Host or supply trip-query exceptions."""
     def __init__(self, flow, acceptance=None, unsupported=None):
         self.flow = flow
         self.acceptance = self._records(acceptance)
@@ -72,8 +72,7 @@ class _Controller:
         defaults = common_limits(dict(modes={}))
         del defaults["modes"]
         return dict(project=str(self.project), defaults=defaults, devices=[
-            dict(row, acceptance=self.acceptance.get(row["model"], {}),
-                 unsupported=self.unsupported.get(row["model"], {}))
+            dict(row, unsupported=self.unsupported.get(row["model"], {}))
             for row in self.rows.values()])
 
     def _idle(self):

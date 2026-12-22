@@ -10,7 +10,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
-from pydantic import StrictFloat, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt
 
 from .experiment import Experiment
 
@@ -33,7 +33,10 @@ def create_server(lab=None, *, structured_only=False):
         ("Use connect_session with the operator-provided local session file first. "
          if on_demand else "") +
         "Read capabilities before use. The external runner must send heartbeat independently. "
-        "Instrument stop revokes the entire group. Never retry uncertain cell execution."
+        "Choose or combine measurement methods within the grant. For native drivers, PyVISA "
+        "or instrument programs the Agent must check limits, log operations and verify shutdown. "
+        "Host stop revokes the group but cannot guarantee native program abort. "
+        "Never retry uncertain cell execution."
     ))
 
     if on_demand:
@@ -91,8 +94,15 @@ def create_server(lab=None, *, structured_only=False):
 
     @tool
     def capabilities() -> dict:
-        """List the operator's grant, authorized reads, sources, hold limits and quotas."""
+        """Read device limits and Host operations. See native for Agent-managed I/O and cached status."""
         return client.capabilities()
+
+    @tool
+    def set_session_limits(changes: dict, user_approved: StrictBool) -> dict:
+        """Only on explicit user instruction. Changes the idle grant and subsequent grants
+        in this Host process. Allowed keys: max_points, max_rounds, max_remeasures,
+        max_wait_s, stall_s. Confirm scope and values with the user before calling."""
+        return client.set_session_limits(changes, user_approved=user_approved)
 
     @tool
     def heartbeat() -> dict:
@@ -108,11 +118,20 @@ def create_server(lab=None, *, structured_only=False):
     @tool
     def source(run_id: str, mode: Literal["volt", "curr"], value: StrictFloat, request_id: str,
                action: Literal["ramp", "source", "sample-at"],
-               amplitude: Literal["peak", "rms"] | None = None, wait_s: StrictFloat = 0) -> dict:
-        """Ramp, take one bounded step (source), or ramp/settle/read (sample-at). SI units."""
+               amplitude: Literal["peak", "rms"] | None = None, wait_s: StrictFloat = 0,
+               frequency: StrictFloat | None = None,
+               waveform: Literal["sine", "square", "ramp"] | None = None,
+               duty: StrictFloat | None = None, offset: StrictFloat | None = None,
+               pulse: StrictBool | None = None) -> dict:
+        """Ramp, step or sample. AC frequency in Hz, SR860 offset in V, 6221 waveform and duty in percent.
+        Only use pulse=true for an authorized pulse edge with source or sample-at."""
         data = dict(id=run_id, mode=mode, value=value)
         if amplitude is not None:
             data["amplitude"] = amplitude
+        for key, setting in (("frequency", frequency), ("waveform", waveform), ("duty", duty),
+                             ("offset", offset), ("pulse", pulse)):
+            if setting is not None:
+                data[key] = setting
         if action == "sample-at" or wait_s != 0:
             data["wait_s"] = wait_s
         return client.call(action, data, request_id=request_id)
@@ -124,9 +143,12 @@ def create_server(lab=None, *, structured_only=False):
 
     @tool
     def direct(run_id: str, action: Literal["output-status", "off", "end"],
-               request_id: str) -> dict:
-        """Check output, explicitly switch off, or end a direct round under the grant."""
-        return client.call(action, dict(id=run_id), request_id=request_id)
+               request_id: str, hold_value: StrictFloat | None = None) -> dict:
+        """Check output, switch off, or end. Only end may request a granted hold in V or A."""
+        data = dict(id=run_id)
+        if hold_value is not None:
+            data["hold_value"] = hold_value
+        return client.call(action, data, request_id=request_id)
 
     @tool
     def preflight(plan: dict, instrument: str | None = None) -> dict:
@@ -164,14 +186,16 @@ def create_server(lab=None, *, structured_only=False):
                       mode: Literal["volt", "curr"] | None = None,
                       value: StrictFloat | None = None,
                       amplitude: Literal["peak", "rms"] | None = None,
-                      duration_s: StrictFloat | None = None, until: dict | None = None) -> dict:
+                      duration_s: StrictFloat | None = None, until: dict | None = None,
+                      frequency: StrictFloat | None = None, offset: StrictFloat | None = None) -> dict:
         """Count caps attempts. Duration alone ends capture, with until it gates evaluation.
         Until takes kind (above, below, stable), window, value, and for lockin, component.
-        Use source to adjust bias. Inspect changes, goal_met and stop_reason in capture_data.
+        Optional initial lock-in frequency in Hz and SR860 offset in V. Use source for adjustments.
+        Inspect changes, goal_met and stop_reason in capture_data.
         """
         run_id = lab.start_capture(instrument, quantity, count, interval_s, request_id=request_id,
                                    mode=mode, value=value, amplitude=amplitude,
-                                   duration_s=duration_s, until=until)
+                                   duration_s=duration_s, until=until, frequency=frequency, offset=offset)
         return dict(id=run_id, archive=lab.capture(run_id).archive)
 
     @tool
@@ -204,12 +228,14 @@ def create_server(lab=None, *, structured_only=False):
     if not structured_only:
         @tool
         def start_kernel() -> dict:
-            """Start or reuse this Agent's independent local Python Kernel with client injected."""
+            """Start or reuse an independent local Python Kernel with client and proj_path injected."""
             return lab.start_kernel()
 
         @tool
         def execute_cell(code: str):
             """Run one cell as the local OS user. Preserve variables, text, images and errors.
+            Custom recipes, drivers, instrument programs, PyVISA and manual data files are supported.
+            Check the grant yourself for native I/O. The Host cannot enforce arbitrary commands.
             Preview changes to existing project or database files using file_changes.preview, ask the user
             in chat, then use file_changes.confirmed once in a separate cell only if approved.
             """

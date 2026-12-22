@@ -57,7 +57,9 @@ class Notebook:
             cells=[nb.v4.new_markdown_cell(
                 "# PyFlexLab 实验记录\n\n"
                 "时间为 UTC。每个 Kernel 中的 `client` 由运行程序注入，凭据不随记录保存。"
-                "重新执行前请检查所有加源步骤并取得新的人工授权。原始读数与停机状态以仪器端归档为准。")])
+                "重新执行前请检查所有加源步骤并取得新的人工授权。\n\n"
+                "Host 仅记录经其发出的操作。独立驱动、PyVISA 和仪器程序由 Agent 核对授权边界，"
+                "另行记录原始读数、运行条件和停机回读。Host 状态不能证明外部程序已停止。")])
         endpoint = json.loads(session_file.read_text(encoding="utf-8"))
         self.database = endpoint.get("database")
         self.secrets = [endpoint["token"], str(session_file), session_file.as_posix(), session_file.name]
@@ -120,8 +122,10 @@ class Kernel:
             self.channels.start_channels()
             self.channels.wait_for_ready(timeout=30)
             reply = self.channels.execute_interactive(
+                "from pathlib import Path\n"
+                f"proj_path = Path({str(notebook.project)!r})\n"
                 "from pyflexlab_ai._project_guard import protect_project\n"
-                f"file_changes = protect_project({str(notebook.project)!r}, {notebook.database!r})\n"
+                f"file_changes = protect_project(proj_path, {notebook.database!r})\n"
                 "from pyflexlab_ai.notebook import kernel_client\n"
                 "client = kernel_client()\n%matplotlib inline",
                 store_history=False, allow_stdin=False, timeout=30, output_hook=lambda msg: None)

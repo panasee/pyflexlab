@@ -10,15 +10,14 @@ from PyQt6 import QtCore as C, QtWidgets as W
 
 
 QUOTAS = {
-    "max_rounds": "常规轮次上限", "max_remeasures": "每轮补测次数", "max_points": "单轮点数上限",
-    "min_interval_s": "最短间隔 (s)", "max_wait_s": "计划等待上限 (s)",
-    "heartbeat_s": "心跳间隔 (s)", "disconnect_s": "失联超时 (s)", "stall_s": "无进展超时 (s)",
+    "min_interval_s": "最短间隔 (s)",
+    "heartbeat_s": "心跳间隔 (s)", "disconnect_s": "失联超时 (s)",
 }
 READS = {"temperature": "温度", "field": "磁场", "angle": "角度", "volt": "电压", "lockin": "X / Y / R / θ"}
 CHOICES = {
     "smu": [("电压源 · 测电流", "volt"), ("电流源 · 测电压", "curr"), ("两种模式均授权", "both")],
     "B2902B": [("电压源 · 测电流", "volt"), ("电流源 · 测电压", "curr")],
-    "6221": [("直流", "dc"), ("正弦波", "sine"), ("方波", "square"), ("斜坡波", "ramp")],
+    "6221": [("直流 DC", "dc"), ("交流 AC", "ac")],
     "lockin": [("仅读取", "read"), ("读取及正弦输出", "sine")],
     "read": [("仅读取", "read")],
 }
@@ -94,6 +93,7 @@ class ModeFields(W.QGroupBox):
         add("lower", f"下限 ({unit})")
         add("upper", f"上限 ({unit})")
         add("max_step", f"最大步长 ({unit})", "留空按库规则计算，预览时核对" if smu else "")
+        flag("allow_pulse", "允许脉冲（仅明确标记的输出跳变可超过最大步长）")
         if not lockin:
             add("compliance", "限流 (A)" if mode == "volt" else "限压 (V)")
         if smu:
@@ -101,16 +101,13 @@ class ModeFields(W.QGroupBox):
                 "模拟表可留空" if row["model"] == "SimMeter" else "")
         if row["kind"] == "6221":
             self.fixed["waveform"] = choice
-        if wave or lockin:
-            add("frequency", "固定频率 (Hz)")
-        if choice in ("square", "ramp"):
-            add("duty", "占空比 / 斜坡比例 (%)")
         if row["model"] == "SR860":
-            add("offset", "固定偏置 (V)")
+            add("max_peak", "总峰值上限 (V，仪器设定值)")
+            add("max_offset_step", "直流偏置最大步长 (V)")
+            form.addRow(text_label("总峰值按 |直流偏置| + √2 × 交流有效值核算。请按接线和负载折算样品安全值，高阻差分下可能达到设定值的两倍。交接时直流偏置须为零。"))
         add("call_hold_s", "操作间保持上限 (s)", "留空则加源调用结束时关闭")
         if smu:
-            add("hold_value", f"轮间保持值 ({unit})", "默认回零并关闭")
-            add("hold_s", "轮间保持上限 (s)", "与保持值一起填写")
+            add("hold_s", "轮间保持上限 (s)", "留空禁用。授权后由 Agent 在输出范围内选值")
         flag("transition", "允许在零与扫描边界之间过渡")
         if lockin:
             flag("allow_no_compliance", "确认无电流保护")
@@ -158,8 +155,6 @@ class InstrumentForm(W.QWidget):
             self.unit = W.QComboBox()
             self.unit.addItems(["请选择输入单位", "V", "A"])
             form.addRow("锁相输入", self.unit)
-        self.evidence = text_label()
-        self.layout_box.addWidget(self.evidence)
         self.layout_box.addStretch()
         self.fields = {}
         self.choice.currentIndexChanged.connect(self.rebuild)
@@ -172,12 +167,6 @@ class InstrumentForm(W.QWidget):
         self.fields = {}
         choice = self.choice.currentData()
         keys = ["volt", "curr"] if choice == "both" else [choice] if choice else []
-        if self.row["model"] in ("SimMeter", "SimITC", "SimMag"):
-            self.evidence.setText("模拟设备 · 无需真机验收")
-        else:
-            self.evidence.setText("\n".join(
-                f"验收记录 · {k}   {self.row['acceptance'].get(k, '缺失，请在 Notebook 提供')}"
-                for k in keys))
         for key in keys:
             if key == "read":
                 continue
@@ -260,7 +249,7 @@ class Window(W.QMainWindow):
         self.devices = W.QListWidget()
         self.devices.setMinimumWidth(220)
         sidebar.addWidget(self.devices)
-        sidebar.addWidget(text_label("勾选要交接的仪器，点击名称编辑权限。刷新会重置表单。", "muted"))
+        sidebar.addWidget(text_label("勾选仪器并设置安全边界。具体实验参数由 Agent 在授权范围内决定。刷新会重置表单。", "muted"))
         row.addLayout(sidebar, 1)
         self.stack = W.QStackedWidget()
         self.stack.addWidget(text_label("当前没有已加载的仪器。请在原 Notebook 加载后刷新。"))
@@ -268,7 +257,7 @@ class Window(W.QMainWindow):
         self.devices.currentRowChanged.connect(lambda i: self.stack.setCurrentIndex(i + 1))
         self.quotas, self.quota_form = form_page()
         self.inputs = {}
-        self.tabs.addTab(scroll(self.quotas), "会话设置")
+        self.tabs.addTab(scroll(self.quotas), "运行保护")
         self.monitor = W.QPlainTextEdit()
         self.monitor.setReadOnly(True)
         self.monitor.setPlaceholderText("授权后显示心跳、轮次、采样点数、输出状态和告警。")
@@ -340,7 +329,7 @@ class Window(W.QMainWindow):
 
     def preview(self):
         try:
-            common = {k: number(edit, QUOTAS[k], k in ("max_points", "max_rounds", "max_remeasures"))
+            common = {k: number(edit, QUOTAS[k])
                       for k, edit in self.inputs.items()}
             selection = {}
             for i, form in enumerate(self.forms):
@@ -365,7 +354,7 @@ class Window(W.QMainWindow):
         dialog.resize(720, 620)
         layout = W.QVBoxLayout(dialog)
         members = review.get("instruments") or {review["instrument"]: review}
-        layout.addWidget(text_label("核对以下仪器、范围、单位和验收记录", "heading"))
+        layout.addWidget(text_label("核对以下仪器、范围、单位和安全设置", "heading"))
         layout.addWidget(text_label(next(iter(members.values()))["project"]))
         lines = []
         for name, config in members.items():
@@ -373,6 +362,12 @@ class Window(W.QMainWindow):
             for mode, spec in config["modes"].items():
                 lines.append(f"  {mode}   [{spec['lower']}, {spec['upper']}] {spec['unit']} "
                              f"{spec.get('amplitude', '')}   步长 ≤ {spec['max_step']}")
+                if spec.get("allow_pulse"):
+                    lines.append("  允许脉冲跳变超过最大步长，输出范围和保护仍生效")
+                if "max_peak" in spec:
+                    lines.append(f"  仪器设定总峰值 ≤ {spec['max_peak']} V，直流步长 ≤ {spec['max_offset_step']} V")
+                if "hold_s" in spec:
+                    lines.append(f"  轮间保持 ≤ {spec['hold_s']} s，保持值受同一输出范围限制")
             if not config["modes"]:
                 lines.append("  仅读取")
         raw = W.QPlainTextEdit()
@@ -380,6 +375,9 @@ class Window(W.QMainWindow):
         raw.setPlainText("\n".join(lines) + "\n\n完整授权参数\n" +
                          json.dumps(review, ensure_ascii=False, indent=2))
         layout.addWidget(raw)
+        layout.addWidget(text_label(
+            "Agent 可在授权范围内直接使用驱动、PyVISA 或仪器内置程序。此时由 Agent 核对边界，"
+            "Host 无法逐条检查指令或保证中止仪器程序。"))
         layout.addWidget(text_label("确认后将独占所选仪器，开始失联计时。整组任一设备异常都会触发收回。"))
         buttons = W.QHBoxLayout()
         buttons.addWidget(button("返回修改", dialog.reject))
@@ -409,7 +407,7 @@ class Window(W.QMainWindow):
         self.state.setText("正在收回…")
 
     def update_status(self, data):
-        lines = []
+        lines = ["以下为 Host 缓存状态。独立通信和内置程序的输出、停机结果需另行核实。"]
         alerts = list(data["alerts"])
         beats = []
         for name, item in data["instruments"].items():

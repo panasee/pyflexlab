@@ -831,6 +831,7 @@ class FastCSVWriter:
         flush_interval: int = 14,
         force_sync: bool = True,
         numeric_format: str = ".12f",
+        *, exclusive: bool = False,
     ):
         """
         Args:
@@ -839,6 +840,7 @@ class FastCSVWriter:
             flush_interval: Number of records between disk syncs (default: 100)
             force_sync: If True, use os.fsync() to ensure data is on disk (default: True)
             numeric_format: Numeric formatting; '.17g' retains small currents.
+            exclusive: Require a new file on initial open.
         """
         self.file_path = file_path
         self.buffer_size = buffer_size
@@ -849,13 +851,14 @@ class FastCSVWriter:
         self._csv_writer = None
         self._buffer = []
         self._record_count = 0
-        self._open_file()
+        self._open_file(exclusive=exclusive)
         atexit.register(self.close)
 
-    def _open_file(self):
+    def _open_file(self, *, exclusive=False):
         """Open the file."""
         if self._file_handle is None:
-            self._file_handle = open(self.file_path, 'a', newline='', buffering=-1, encoding='utf-8')
+            self._file_handle = open(self.file_path, 'x' if exclusive else 'a',
+                                     newline='', buffering=-1, encoding='utf-8')
             self._csv_writer = csv.writer(self._file_handle, delimiter=',')
         
     def __enter__(self):

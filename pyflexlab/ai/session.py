@@ -11,9 +11,9 @@ from pyflexlab_ai.conditions import CaptureMonitor, validate_window
 
 from .._ownership import exclusive
 from . import analysis
-from .devices import adapter, bus_for
-from .policy import (OTHER, Rejected, fields, label, mode_limits, number, recipe, require,
-                     target, within_step)
+from .devices import AC_KEYS, adapter, bus_for, check_ac_request
+from .policy import (OTHER, Rejected, check_hold, fields, label, mode_limits, number, recipe, require,
+                     set_process_limits, target, within_step)
 from .records import Run, write_json
 
 log = logging.getLogger(__name__)
@@ -170,19 +170,23 @@ class Session:
 
     def _capture(self, plan):
         fields(plan, ["quantity", "mode", "value", "amplitude", "interval_s", "count",
-                      "duration_s", "until"])
+                      "duration_s", "until"], ["frequency", "offset"])
         count = plan["count"]
         require(type(count) is int and 1 <= count <= self.config["max_points"], "point_count")
         interval = number(plan["interval_s"], "interval_s", positive=True)
         mode = plan["mode"]
         if mode is None:
-            require(plan["value"] is None and plan["amplitude"] is None and
+            require("frequency" not in plan and "offset" not in plan and
+                    plan["value"] is None and plan["amplitude"] is None and
                     (not self.config["modes"] or self.config.get("read") == "lockin"),
                     "invalid_capture_mode")
         else:
             spec = mode_limits(self.config, mode)
             number(plan["value"], "value")
             require(plan["amplitude"] == spec.get("amplitude"), "wrong_amplitude_basis")
+            if "frequency" in plan or "offset" in plan or "max_peak" in spec:
+                require(self.config.get("read") == "lockin", "ac_source_required")
+                check_ac_request(self.smu, plan)
             require(count == 1 or interval < spec.get("call_hold_s", 0), "insufficient_hold")
         quantity = self.config.get("read", OTHER.get(mode))
         require(quantity and quantity == plan["quantity"], "wrong_quantity")
@@ -195,7 +199,14 @@ class Session:
     def _direct(self, action, data):
         run = self.active
         require(run and run.direct and data.get("id") == run.id, "no_direct_run")
-        if action in ("off", "end", "output-status"):
+        if action == "end":
+            fields(data, ["id"], ["hold_value"])
+            if "hold_value" in data:
+                require(not run.capture and run.counted and self.smu.output == "on",
+                        "hold_requires_active_source")
+                check_hold(data, self.smu.limits)
+            return
+        if action in ("off", "output-status"):
             fields(data, ["id"])
             if action == "off":
                 require(self.config["modes"], "read_only")
@@ -210,7 +221,9 @@ class Session:
                 require(capture.plan["mode"] is not None, "capture_read_only")
                 if capture.start is None:
                     require(data.get("mode") == capture.plan["mode"] and
-                            data.get("value") == capture.plan["value"], "capture_initial_target")
+                            data.get("value") == capture.plan["value"] and
+                            data.get("frequency") == capture.plan.get("frequency") and
+                            data.get("offset") == capture.plan.get("offset"), "capture_initial_target")
             elif capture.plan["mode"] is not None:
                 require(capture.start is not None, "capture_not_started")
         if action in ("sense", "sample-at"):
@@ -227,8 +240,12 @@ class Session:
             return
         require(action in ("source", "ramp", "sample-at"), "unknown_action")
         require(self.config["modes"], "read_only")
-        fields(data, ["id", "mode", "value"], ["amplitude", "wait_s"] if action == "sample-at"
-               else ["amplitude"])
+        optional = ["amplitude", *AC_KEYS]
+        if action in ("source", "sample-at"):
+            optional.append("pulse")
+        if action == "sample-at":
+            optional.append("wait_s")
+        fields(data, ["id", "mode", "value"], optional)
         if action == "sample-at":
             require(self.config.get("read", True), "no_sensor")
             duration = number(data.get("wait_s", 0), "wait_s")
@@ -237,7 +254,13 @@ class Session:
         limits = mode_limits(self.config, mode)
         require(run.mode in (None, mode), "finish_before_switch")
         goal = target(data["value"], limits)
+        pulse = data.get("pulse", False)
+        require(type(pulse) is bool, "invalid_flag", field="pulse")
+        require(not pulse or limits.get("allow_pulse") is True, "pulse_not_allowed")
         require(data.get("amplitude") == limits.get("amplitude"), "wrong_amplitude_basis")
+        if "max_peak" in limits or any(key in data for key in AC_KEYS):
+            require(limits.get("amplitude"), "ac_source_required")
+            check_ac_request(self.smu, data)
         if "floor" in limits:
             require(goal >= limits["floor"], "below_driver_floor")
         if self.config["model"] == "SR830":
@@ -248,8 +271,12 @@ class Session:
             require(goal == float(f"{goal:.6g}"), "requires_six_significant_digits")
         start = self.smu.level if self.smu.mode == mode else 0
         if action == "source":
-            require(within_step(goal - start, limits["max_step"]), "use_ramp",
+            require(pulse or within_step(goal - start, limits["max_step"]), "use_ramp",
                     max_step=limits["max_step"])
+            if "offset" in data:
+                step = limits["max_offset_step"]
+                require(within_step(data["offset"] - self.smu.offset, step), "use_ramp",
+                        max_offset_step=step)
         if not run.counted:
             require(self.rounds < self.config["max_rounds"], "round_limit")
 
@@ -277,6 +304,8 @@ class Session:
                 fields(message, ["action", "data"], ["request_id"])
                 action, data = label(message["action"]), message["data"]
                 require(isinstance(data, dict))
+                if action == "set-session-limits":
+                    return self._set_limits(data, [self])
                 if action in ("capabilities", "heartbeat", "end-session"):
                     fields(data)
                     if action == "heartbeat":
@@ -286,10 +315,20 @@ class Session:
                         self._revoke("end_session")
                     else:
                         active = self.active
+                        # A snapshot for coordinating independent drivers, never a
+                        # lock or a physical readback for out-of-process commands.
+                        shared = [name for name, member in self.group.members.items()
+                                  if member is not self and member.smu.bus is self.smu.bus] if self.group else []
+                        native = dict(
+                            boundary_check="agent", host_enforced=False,
+                            host_busy=bool(active or self.job or self.hold is not None),
+                            host_output_cached=self.smu.output, shared_with=shared,
+                            not_guaranteed=["command_validation", "exclusive_io", "output_monitoring",
+                                            "quota_tracking", "command_logging", "program_abort", "shutdown"])
                         reads = ([self.config["read"]] if self.config.get("read") else
                                  [] if self.config.get("direct_only") else
                                  [OTHER[m] for m in self.config["modes"]])
-                        return dict(ok=True, limits=self.config, mode=self.smu.mode,
+                        return dict(ok=True, limits=self.config, mode=self.smu.mode, native=native,
                                     reads=reads, sources=list(self.config["modes"]),
                                     recipe=not self.config.get("direct_only"),
                                     remaining=self.config["max_rounds"] - self.rounds,
@@ -341,6 +380,24 @@ class Session:
         except Rejected as exc:
             return exc.reply
 
+    @staticmethod
+    def _set_limits(data, members):
+        # All members share the group lock. Never change an accepted run mid-flight.
+        fields(data, ["changes", "user_approved"])
+        require(data["user_approved"] is True, "user_approval_required")
+        for member in members:
+            member._timeouts()
+            require(not member.reason, "revoked")
+            require(not member.active and not member.job and member.hold is None, "busy")
+        changes = data["changes"]
+        overrides = set_process_limits(changes)
+        for member in members:
+            before = {key: member.config[key] for key in changes}
+            member.config.setdefault("limit_changes", []).append(
+                dict(time=time(), previous=before, changes=changes.copy(), user_approved=True))
+            member.config.update(changes)
+        return dict(ok=True, process_overrides=overrides)
+
     def _dispatch(self, action, data, key, signature):
         require(not self.job, "busy")
         require(self.hold is None or monotonic() < self.hold, "hold_expired")
@@ -377,11 +434,12 @@ class Session:
             self.rounds += 1
         run.counted = True
 
-    def _finish_output(self, run):
+    def _finish_output(self, run, data):
         if run.counted:
             limits = self.smu.limits
-            if self.smu.output == "on" and "hold_s" in limits:
-                self.smu.move(run.mode, limits["hold_value"])
+            value = data.get("hold_value", limits.get("hold_value"))
+            if self.smu.output == "on" and value is not None:
+                self.smu.move(run.mode, value)
                 self.hold = monotonic() + limits["hold_s"]
             elif self.smu.output not in ("off", "logical_off", "read_only"):
                 self.smu.off()
@@ -403,7 +461,7 @@ class Session:
             source = run.recipe(smu, self._planned).record_source
             for row in source.factory():
                 run.save(row)
-            self._finish_output(run)
+            self._finish_output(run, data)
             run.finish(smu)
             return
         capture = run.capture
@@ -418,10 +476,17 @@ class Session:
                 run.open()
             if action != "sense":
                 previous = run.target
-                response["source"] = smu.move(run.mode, data["value"])
+                settings = {k: data[k] for k in AC_KEYS if k in data}
+                before = smu.report() if settings else {}
+                response["source"] = smu.move(run.mode, data["value"], pulse=data.get("pulse", False),
+                                              **settings)
                 run.target = data["value"]
                 if capture and previous is not None:
-                    capture.adjusted(previous, run.target, action, response["source"])
+                    if "offset" in settings:
+                        before["offset"] = before["offset_V"]
+                    changes = {k: dict(previous=before.get(k), target=v) for k, v in settings.items()
+                               if before.get(k) != v}
+                    capture.adjusted(previous, run.target, action, response["source"], changes)
             if capture:
                 capture.begin()
             if action == "sample-at":
@@ -463,7 +528,7 @@ class Session:
                     capture.finish("cancelled")
                 if run.counted and smu.output == "on":
                     smu.off()
-            self._finish_output(run)
+            self._finish_output(run, data)
         response["status"] = smu.report()
         if capture:
             response["capture"] = capture.progress()

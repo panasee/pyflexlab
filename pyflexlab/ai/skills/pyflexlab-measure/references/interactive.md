@@ -1,5 +1,79 @@
 # Interactive Agent workflow
 
+## Independent instrument access
+
+Choose the method that fits the timing, readout and experiment. The operator's grant applies equally to a Recipe, Host commands, independent code and programs running on instruments. Use the same independent runner heartbeat throughout. A method change within the grant does not require another approval. Read-only devices remain read-only. Keep compliance, ranges, step limits, pulse permission, units, output durations and quotas intact. Keep the user's file rules for every method.
+
+### What the Host can check
+
+- The managed client validates requests, serializes managed I/O and records its commands. The Host checks the configured protections and attempts shutdown on stop, fault or heartbeat expiry.
+- For a vendor driver, raw PyVISA, custom script or a downloaded program, **the Agent must check the boundaries**. The Host cannot inspect arbitrary instructions, reserve external connections, enforce timing or count external points, see every output, log every operation or guarantee stopping the program. A custom Recipe can mix both paths. Classify by how each instrument is actually accessed.
+- Read current capabilities first. Match the exact address, model, channel and wiring to the grant. Check `native.host_busy`, `active`, held outputs, `native.shared_with` and all members sharing an address. These are snapshots. Coordinate ownership with other tasks, finish conflicting operations and verify idle before switching paths. Never force a lock, reset an instrument on connect, or guess a resource address. Stop if a necessary precondition cannot be established.
+- Keep a record of method, parameters, executed program/version, timing, units, raw data, gaps and final readback. The Notebook captures executed cells and displayed outputs. It cannot see every bus transaction. Count independent operations against the same budgets and reconcile them with Host counters manually.
+
+### PyVISA and device-side programs
+
+For a communication check, use the instrument's documented, non-mutating identification query on the exact granted resource. Confirm the termination, backend and timeout. For example, in a Kernel with a single idle SCPI device that supports `*IDN?` and line-feed termination:
+
+~~~python
+import pyvisa
+caps = client.capabilities()
+if not caps.ok or caps.native["host_busy"] or not caps.limits["resource"]:
+    raise RuntimeError("Check the active grant and resource")
+rm = pyvisa.ResourceManager()
+try:
+    with rm.open_resource(caps.limits["resource"], timeout=2000,
+                          read_termination="\n", write_termination="\n") as dev:
+        print(dev.query("*IDN?"))
+finally:
+    rm.close()
+~~~
+
+For fast measurements use the model's internal trigger engine, list, buffer or programming language as appropriate. Check the actual firmware and manual. Verify every output and transition, including startup, repeated loops, exceptions and return to idle. Bound the run in the device itself, configure independent protection and prepare a tested abort path before starting. Verify completion, buffer length, timestamps, compliance flags and final physical state. Never infer completion from elapsed time or an idle Host. If communications fail, stop the group, attempt the documented safe abort and tell the operator which states remain unknown. Do not reconnect to repeat a write of uncertain outcome.
+
+### Recipes, individual operations and files
+
+The persistent Kernel exposes `client` and `proj_path`. You can use the regular `MeasurementRecipe` API with `flow = AgentFlow(client)` from `pyflexlab.ai`. Its default output directory is unique under `proj_path/AI/recipes`. It skips project registration. Its Python process has its own instruments. To reuse the Host's initialized instruments, use a `RecordSource` whose factory calls the managed client. Native wrappers participate in the Agent's own safety checks. The simple Host I–V plan is a separate convenience.
+
+For example, with a simulated source named `smu` approved for the following voltages:
+
+~~~python
+from pyflexlab.ai import AgentFlow
+from pyflexlab.measure_flow import MeasurementRecipe, RecordSource
+
+flow = AgentFlow(client)
+def points():
+    with client.direct("smu", auto_analysis=False) as meter:
+        for v in (0.1, 0.2):
+            point = meter.sample_at(v, type_str="volt")
+            yield v, point.reading
+
+record = RecordSource(points, ("target_V", "current_A"), flow.proj_path / "curve.csv")
+result = flow.run_recipe(MeasurementRecipe((), record_source=record))
+print(result["file_path"])
+~~~
+
+For manual recording, keep one new file open across the readings or write a new file per batch. The following example assumes an authorized SimMeter with a pulse grant, sufficient hold time and measured voltage readback. Choose the actual readout method for the device. A voltage/current ratio is a static resistance estimate, not a differential measurement.
+
+~~~python
+import csv
+from uuid import uuid4
+with client.direct("smu", auto_analysis=False) as meter:
+    meter.uni_output(0.8, type_str="volt", pulse=True)
+    point = meter.sample_at(0.1, type_str="volt", pulse=True)
+    meter.output_switch("off")
+if "sample" not in point:
+    raise RuntimeError(f"Missing readout {point.missing_id}")
+v, i = point.sample["actual"], point.reading
+resistance = v / i if v is not None and i not in (0, None) else None
+path = proj_path / "AI" / f"readout-{uuid4().hex}.csv"
+with path.open("x", newline="", encoding="utf-8") as file:
+    writer = csv.writer(file)
+    writer.writerow(["run_id", "timestamp", "V", "A", "R_ohm"])
+    writer.writerow([meter.id, point.sample["timestamp"], v, i, resistance])
+print(path)
+~~~
+
 ## File changes
 
 The independent Kernel provides `file_changes`. New files need no approval. Prefer exclusive creation (`open(path, "x")`) and a new plot filename for each revision. Ask before editing a file that already exists, including one created earlier by the Agent. Keep the heartbeat running while waiting, without exceeding the output hold time.

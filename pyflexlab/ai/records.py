@@ -50,6 +50,10 @@ class Run:
         self.direct_only = config.get("direct_only", False)
         self.columns = COLUMNS + (("instrument", "channel", "quantity", "amplitude")
                                   if self.direct_only else ())
+        if self.quantity == "lockin" and config["modes"]:
+            self.columns += ("frequency_Hz",)
+            if "max_peak" in config["modes"]["volt"]:
+                self.columns += ("offset_V",)
         self.read_unit = config.get("read_unit")
         self.counted = False
         self.open_attempted = False
@@ -102,6 +106,10 @@ class Run:
                self.read_unit if self.direct_only else UNIT[OTHER[self.mode]], report["tripped"])
         if self.direct_only:
             row += (self.instrument, self.channel, self.quantity, report.get("amplitude"))
+        if "frequency_Hz" in self.columns:
+            row += (report["frequency"],)
+        if "offset_V" in self.columns:
+            row += (report["offset_V"],)
         return row
 
     def recipe(self, smu, wait):

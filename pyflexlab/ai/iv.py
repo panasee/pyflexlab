@@ -67,6 +67,7 @@ class SMU:
         self.last_step = -math.inf
         self.output = "unknown"
         self.level = 0.0
+        self._pulse_target = None
         self.actual = None
         self.trip = None
         self.cleaning = False
@@ -230,6 +231,10 @@ class SMU:
         return self.report()
 
     def write(self, value):
+        self._timed_write(self._write_level, value)
+        self.meter.output_target = value
+
+    def _timed_write(self, setter, value):
         delay = self.last_step + self.config["min_interval_s"] - monotonic()
         if delay > 0:
             if self.cleaning:
@@ -237,12 +242,11 @@ class SMU:
             else:
                 self.wait(delay, ramp=True)
         try:
-            self._write_level(value)
+            setter(value)
         finally:
             # A stop can arrive during the write, before io() returns to us.
             # The first shutdown step must still respect the minimum interval.
             self.last_step = monotonic()
-        self.meter.output_target = value
 
     def _write_level(self, value):
         if self.sim:
@@ -278,7 +282,24 @@ class SMU:
             self.progress()
         self.level = confirmed
 
-    def move(self, mode, goal):
+    def _output_steps(self, goal, pulse):
+        if pulse:
+            require(self.limits.get("allow_pulse") is True, "pulse_not_allowed")
+            if self.level != goal:
+                yield goal
+        else:
+            yield from steps(self.level, goal, self.limits["max_step"])
+
+    def _write_step(self, value, pulse):
+        # A stop can interrupt the write before the normal readback. Only this
+        # exact pending setpoint may explain a large jump during shutdown.
+        if pulse:
+            self._pulse_target = value
+        self.write(value)
+        self.confirm_step(value)
+        self._pulse_target = None
+
+    def move(self, mode, goal, *, pulse=False):
         if self.output == "on" and mode != self.mode:
             self.off()
         self.select(mode)
@@ -298,9 +319,8 @@ class SMU:
             self.actual = self.read_actual()
             self.movement = Movement(self.actual, self.limits.get("change_threshold", 0))
         self.monitor()
-        for value in steps(self.level, goal, self.limits["max_step"]):
-            self.write(value)
-            self.confirm_step(value)
+        for value in self._output_steps(goal, pulse):
+            self._write_step(value, pulse)
         return self.report()
 
     def sample(self):
@@ -330,7 +350,7 @@ class SMU:
         start = self.read_level()
         if self.functions() != (self.mode, OTHER[self.mode]):
             raise RuntimeError("Function changed during shutdown")
-        if not within_step(start - self.level, self.limits["max_step"]):
+        if start != self._pulse_target and not within_step(start - self.level, self.limits["max_step"]):
             raise RuntimeError("Unsafe shutdown ramp start")
         for value in steps(start, 0, self.limits["max_step"]):
             self.write(value)

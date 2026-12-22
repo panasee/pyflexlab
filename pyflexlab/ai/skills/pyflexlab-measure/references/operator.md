@@ -2,7 +2,21 @@
 
 人工在原 Notebook 或脚本中选择已经初始化的空闲仪器，预览限制后明确交接。Agent 在同一台电脑上用命令行或 Python 自由编排操作。循环、判断、采样时间和跨仪器分析由 Agent 决定。常规单源扫描可选 Recipe。原有人工流程无需启动服务，也无需改写 Recipe。
 
-**当前仅完成离线验证。** 所有真机型号、通道和模式均需另行验收。示例数值只用于模拟，请勿复制到真机。
+仪器代码按型号和模式在开发阶段验收。日常实验和更换电脑均无需提交验收记录，每次实验仍需人工确认安全边界。示例数值只用于模拟，请勿复制到真机。
+
+## 授权边界与方法选择
+
+同一次授权内，Agent 可自行组合标准 Recipe、单次仪器操作、自编 Python、仪器内置程序、其他驱动及 PyVISA 通信。选择方法无需逐项申请。授权仪器、通道、读写范围、保护值、步长与脉冲权限、时间限制、配额和文件规则始终有效。只读设备仍只读。
+
+| 执行路径 | 谁负责检查和记录 |
+| --- | --- |
+| 经过 Host 的操作，例如 `client.direct` 或内置 I–V 扫描 | Host 校验请求、协调访问、记录操作，故障或失联时尝试整组停机。 |
+| 自己打开的 PyVISA 连接、驱动、仪器内置程序 | Agent 自查每一步和异常路径，记录原始数据、时序、配额消耗和关断回读。Host 无法强制检查外部命令、保证独占、自动计数或确保仪器程序停止。 |
+| 混合 Recipe | 分别按每个操作实际经过的路径判断。Notebook 可保存代码和显示结果，无法自动捕获全部独立通信。 |
+
+独立通信前核对授权地址和共享通道。面板显示 Host 缓存，不能证明独立程序已停止。仪器内部高速测试应事先确定设备端保护、有限执行范围、中止方式和结束回读。用户停止、失联、保护触发或输出不明时需要停止整组，另外核实独立运行的程序和实际输出。
+
+独立 Kernel 已提供 `proj_path`。自定义 CSV 可在 `proj_path / "AI"` 内用新文件名独占创建。使用完整 Recipe 时可通过 `from pyflexlab.ai import AgentFlow` 创建 `flow = AgentFlow(client)`，调用 `flow.run_recipe(recipe)`。默认数据目录在项目的 `AI/recipes` 下，独立于人工记录，不改项目索引。需要复用 Host 的仪器对象时，通过 `RecordSource` 调用 `client`。详见[独立通信和自定义记录示例](interactive.md#independent-instrument-access)。
 
 ## 像 Notebook 一样分步实验
 
@@ -33,7 +47,7 @@
 
 > 使用 pyflexlab-measure，阅读操作指南，检查 pyflexlab MCP 能否列出工具。尚未授权，不得接入仪器。告诉我你将怎样保持心跳、核实测量边界，以及如何停止和交还控制权。
 
-本机模拟自检不能证明 Codex 已加载项目配置，也不能代替人工真机验收。找不到 Skill 时检查工作目录和入口；找不到 MCP 时核对当前解释器、项目受信任状态和服务启动日志。不要用原始驱动绕过授权。首次练习见[先运行模拟](#先运行模拟)，真机开放前见[实机开放与局限](#实机开放与局限)。
+本机模拟自检不能证明 Codex 已加载项目配置，也不能证明真机当前状态符合交接要求。找不到 Skill 时检查工作目录和入口；找不到 MCP 时核对当前解释器、项目受信任状态和服务启动日志。不要用原始驱动绕过授权。首次练习见[先运行模拟](#先运行模拟)，真机开放前见[实机开放与局限](#实机开放与局限)。
 
 ### 多台电脑与文件保护
 
@@ -47,24 +61,30 @@
 
 ### 仪器授权面板
 
-此窗口仅供人工使用。先在安装了 PyQt6 的桌面 Python 环境中创建 `MeasureFlow`，照常加载和初始化仪器，确保选中的仪器空闲且输出状态符合交接要求。在原 Notebook 中执行下列代码可查看已加载的仪器并授权模拟表。
+此窗口仅供人工使用。先在安装了 PyQt6 的桌面 Python 环境中创建 `MeasureFlow`，照常加载和初始化仪器，确保选中的仪器空闲且输出状态符合交接要求。在原 Notebook 中执行下列代码可查看已加载的仪器并授权真机或模拟表。
 
 ```python
 panel = flow.launch_agent_gui()
 ```
 
-真机必须提供已有验收记录。首次打开时改用以下调用，变量 `verified_records` 由人工准备，格式与 `Host(acceptance=...)` 相同。键为 `(型号字符串, 验收模式)`，值为已有记录的非空引用。例如用 `("2450", "volt")` 标识 2450 电压源模式，其他型号见下方验收说明。记录按型号和模式复用。面板只显示记录，不生成或编辑记录。
-
-```python
-panel = flow.launch_agent_gui(acceptance=verified_records)
-```
-
-1. 核对项目、地址、通道和仪器名称。面板读取 `flow.instrs`，同一对象的别名只显示一次，列表名称按 1 开始编号，例如 `tests_1`。新增设备后点“刷新已加载仪器”，会重置表单。重新调用会返回同一个面板，修改验收记录前请关闭旧窗口。
+1. 核对项目、地址、通道和仪器名称。面板读取 `flow.instrs`，同一对象的别名只显示一次，列表名称按 1 开始编号，例如 `tests_1`。新增设备后点“刷新已加载仪器”，会重置表单。重新调用会返回同一个面板。故障设备请勿勾选。
 2. 勾选仪器并分别配置。仅当源表有明确依据不支持保护查询时，人工可额外传入 `unsupported={(型号, 模式): 依据}` 并逐模式勾选特别授权。检查单位、保护值和保持时间。6221 交流填峰值，锁相正弦输出填有效值。锁相逻辑关闭仍有残余输出。
-3. 核对“会话设置”，其中点数和轮次分别对每台仪器生效。点“预览授权”检查完整范围。只有在“确认并启动授权”后才会核验仪器状态并交接。仅把“复制接入路径”得到的路径交给同机 Agent。面板不会代发心跳，失联计时从授权开始。
+3. 核对“运行保护”。轮数、点数、补测次数、计划等待上限和无进展超时沿用当前进程设置。点“预览授权”检查完整范围。只有在“确认并启动授权”后才会核验仪器状态并交接。仅把“复制接入路径”得到的路径交给同机 Agent。面板不会代发心跳，失联计时从授权开始。
 4. “运行监控”显示缓存的状态、当前轮次和心跳。点“停止并收回控制权”停止整组，或在原进程执行 `panel.reclaim()`。关窗时确认后会等待停机核验，有告警或输出不明时保留窗口，请人工检查并用 `panel.status()` 核对。再次实验需要重新授权。
 
 窗口使用独立的 Qt 进程，仪器和 Host 始终留在原进程。保持原 Python 进程及 Notebook Kernel 运行。不要通过重启 Kernel 或强制结束进程停机。驱动阻塞、原进程崩溃或中断可能延迟或阻止软件停机，必要时使用硬件保护。远程 Notebook 的窗口出现在 Kernel 所在电脑的桌面。
+
+面板只定义安全边界和允许的操作。实验参数由 Agent 根据目标自主决定或与用户讨论后确定。6221 面板只选 AC/DC。AC 支持正弦、方波和斜坡波。交接时会检查当前波形，运行时可用波形见 `limits.waveforms`。旧脚本显式传入的 6221 交流波形记录仍限定该列表。
+
+“允许脉冲”默认不勾选，按仪器和加源模式分别授权。勾选只授予权限，普通加源、扫描和关闭输出仍按原最大步长执行。做脉冲时，Agent 在需要直接跳变的每个边沿单独标记 `pulse=True`。例如使用 `device.uni_output(value, type_str="volt", pulse=True)`，或在 `sample_at` 中带同一标记。标记只对当前操作有效。
+
+每次跳变仍受输出范围、保护、最短间隔、保持时限和 SR860 总峰值及直流偏置步长约束。跨调用维持电平需要授权 `call_hold_s`。返回基线的直接跳变也要显式标记。该功能不自动产生定宽脉冲，不保证硬件时序。
+
+授权后直接在现有的加源操作中按需传入参数。未传入的参数沿用仪器当前值。
+
+- 锁相内部参考和 6221 交流可传 `frequency`（Hz）。锁相开始后台采集时也可指定频率，带源采样行记录 `frequency_Hz`。外部参考不自动切换为内部参考。
+- SR860 面板填写仪器设定总峰值上限和偏置最大步长。按 `|offset| + √2 × RMS` 检查每一步，总峰值上限不超过 6 V，直流偏置绝对值不超过 5 V。请按实际接线和负载折算样品安全值，高阻差分下可能达到设定值的两倍。见 [SR860 手册](https://www.thinksrs.com/downloads/pdfs/manuals/SR860m.pdf#page=98)。动态模式交接要求偏置为零。Agent 在加源或启动采集时可传 `offset`（V），采样记录 `offset_V`。关断先降交流至仪器下限，再按步长回零直流并回读。
+- 6221 交流可传 `waveform`（`sine`、`square`、`ramp`），方波或斜坡可传 `duty`（百分比）。切换时波形可能重新加载，请考虑稳定时间。仍须明确幅值和单位。Python 显式限定的波形或频率继续生效。
 
 ### 每次人工交接
 
@@ -242,21 +262,21 @@ client.end_session()
 - `项目/AI/组号/group.json` 关联每台仪器的子目录。按仪器保存命令、读数和时间，锁相的多分量及单位在 CSV 中为 JSON。只加源时查看 `commands`，不要把设定值当成测量。各成员的记录时间为主机取样完成时刻。
 - 运行异常、失联、`stop`、`session.reclaim()` 或 `end-session` 撤销整组并通知所有成员独立停机。只读成员不发送控制命令。等待 `session.closed` 并逐项检查 `session.status()["instruments"]` 中的输出和告警。重新执行需整组重新授权。参数被拒绝且尚未操作仪器时可以修正。
 
-## 能力与验收边界
+## 仪器能力与授权边界
 
-每个 Host 只接收已配置的对象。新增设备的 `modes` 为空字典时只允许读，授权加源时只列一个预配置模式。每个源必须提供 `lower`、`upper`、`max_step`。下表中的验收键用于各 Host 的 `acceptance={(型号, 验收键): 记录引用}`，记录须对应实际设备、通道、接线和操作。手动先以 `supervised=True` 验证，默认不会开放真机。
+每个 Host 只接收已配置的对象。新增设备的 `modes` 为空字典时只允许读，授权加源时只列一个预配置模式。每个源必须提供 `lower`、`upper`、`max_step`。交接前核对实际设备、通道、接线和允许的操作。
 
-| 型号 | 验收键与读数 | 加源、保护与退出 |
+| 型号 | 模式与读数 | 加源、保护与退出 |
 | --- | --- | --- |
 | SimMeter、6430、2400、2450 | `volt` 或 `curr`，测互补量 | 直接操作或单源 Recipe，沿用下文授权规则 |
 | B2902B | 按通道分别建 Host，`volt` 或 `curr` | 预先固定模式和源量程，关闭自动开关输出，核对 `compliance` 和互补量跳闸回读。回零，关闭并查询对应通道 |
-| 6221 | `dc`、`sine`、`square`、`ramp`，只加源 | `curr` 模式，`waveform` 指定验收键，固定量程和电压保护 `compliance`，检查 MEAS 条件寄存器的过温与限压位。交流需固定 `frequency`、零偏置、固定波形量程、内部启动。方波和斜坡还须固定 `duty` 百分比。退出降幅、终止波形并核验输出已关。DC 回零关断。未开放脉冲、Delta 和任意波 |
-| SR830、SR860 | `read` 或 `sine`，读取 `lockin` 的 X、Y、R、theta。提供顶层 `input_unit` 为 V 或 A，SR860 的 DAT1–4 必须依次对应这四项 | 正弦 `volt` 需固定 `frequency`、SR860 的 `offset`，并明确 `allow_no_compliance=True` 和 `allow_residual=True`。关断沿用 `output_switch("off")` 传零，核验驱动下限，记录 `logical_off` 和残余幅值，偏置保持不变 |
+| 6221 | `dc`、`sine`、`square`、`ramp`，只加源 | 面板仅选 DC 或 AC。交流授权对应 `waveform="ac"`，仅可使用 `limits.waveforms` 所列波形。固定量程和电压保护 `compliance`，检查过温与限压位。交流需零偏置、固定波形量程、内部启动。退出降幅、终止波形并核验输出已关。DC 回零关断。未开放 6221 硬件脉冲序列、Delta 和任意波 |
+| SR830、SR860 | `read` 或 `sine`，读取 `lockin` 的 X、Y、R、theta。提供顶层 `input_unit` 为 V 或 A，SR860 的 DAT1–4 必须依次对应这四项 | 正弦 `volt` 默认不锁定频率。仅在 Python 授权中显式提供 `frequency`（Hz）时核验固定频率。SR860 面板授权 `max_peak`、`max_offset_step`，由 Agent 调节 `offset`。旧 Python 授权显式指定的 `offset` 仍固定。两种型号均需明确 `allow_no_compliance=True` 和 `allow_residual=True`。逻辑关断后核验交流下限，动态偏置回零，固定偏置保持原值 |
 | 2182、SR830Aux、SR860Aux | `read`，读取 `volt` | 只读，AUX 仅输入。共享物理驱动的通道串行通信 |
 | Lakeshore、MercuryITC、ITC503、SimITC | `read`，读取 `temperature`，K | 只读样品温度 |
 | IPS、SimMag、RotatorProbe | `read`，分别读取 `field`（T）和 `angle`（度） | 只读。转台单次查询脉冲，不重连、不发运动或急停命令，越界通知人工 |
 
-SimMeter、SimMag、SimITC 无需真机验收记录。激光不在本轮范围内。Wrapper6500 的构造器明确未实现，无法交接。
+激光不在本轮范围内。Wrapper6500 的构造器明确未实现，无法交接。
 
 ### 交流幅值
 
@@ -358,11 +378,16 @@ finally:
 | `modes` | 只列授权的模式。`volt` 用 V 加源、A 保护和测量，`curr` 用 A 加源、V 保护和测量。每种模式分别填写 `lower`、`upper`、固定 `compliance`。默认不允许切换，列出两个模式才可在轮次间关断后切换。 |
 | `transition` | 区间不含零时须明确设为 `True`，核对预览中的 `transition_bounds`。扫描区间以外只允许往返零点的过渡。 |
 | `max_step`、`min_interval_s` | 每模式单步默认取扫描跨度的 1% 和 `safe_step` 中较小者。全局最短间隔默认 0.2 秒。Recipe 和 `ramp_output` 自动插入过渡步。`uni_output` 超步长即拒绝。 |
+| `allow_pulse` | 默认关闭。只有该模式获准且在 `uni_output` 或 `sample_at` 显式标记的脉冲边沿才可超出 `max_step`。 |
 | `max_wait_s` | 由人工批准每个样点前可静置的最长时间。未授权时不安排静置。 |
 | `call_hold_s` | 每模式轮内保持上限，无预设秒数。未填时加源调用返回前回零关闭，单独读数不会开源。 |
-| `hold_value`、`hold_s` | 每模式轮间保持需同时填写范围内的值与上限。未填时结束即缓慢回零并关断。即使已经关断，独占仍延续到会话结束。 |
+| `hold_s` | 源表只授权轮间最长保持秒数。Agent 按本轮模式在 `lower` 到 `upper` 内选择 `hold_value`，按步长过渡。未选值或超时均回零关断。即使已经关断，独占仍延续到会话结束。 |
 | `heartbeat_s`、`disconnect_s`、`stall_s` | 默认 60、180、600 秒。单轮无固定总时长。计划内等待仅排除无进展计时。有效新样本、累计变化连续两次达阈值或无法读取实际输出时由仪器确认的设定值变化才算进展。设定值不能证明实际输出到位。 |
 | `max_points`、`max_rounds`、`max_remeasures` | 默认 5000 点、10 轮，每原始轮另有 1 次补测。逐步模式首次实际加源才计轮，只有已接受的采样请求占点数。 |
+
+轮间保持可在 Recipe 方案中传 `hold_value`，或在逐步操作末尾调用 `device.end(hold_value=value)`。CLI 使用 `direct end RUN --hold-value VALUE`，MCP 使用 `direct(action="end", run_id=..., request_id=..., hold_value=...)`。逐步操作需要输出仍开启，通常还需 `call_hold_s`。保持值为 0 仍是开启输出。后台采集按原规则结束关断。旧 Python 授权同时传入 `hold_s`、`hold_value` 时仍固定保持值。
+
+仅在用户明确指示具体字段和值后，Agent 可在整组空闲且无保持时调用 `client.set_session_limits({"max_points": 6000}, user_approved=True)`，或使用同名 MCP 工具、`pyflexlab-ai set-session-limits --max-points 6000 --user-approved`。仅开放 `max_points`、`max_rounds`、`max_remeasures`、`max_wait_s` 和 `stall_s`。更改作用于当前授权的全部成员和同一 Host 进程的后续授权。Python 后续显式配置优先。不会重置已用配额，不写入默认配置，重启 Host 进程恢复默认。修改记录保存在会话归档中。确认由 Agent 传达，库无法独立验证聊天内容。
 
 预检不会调用仪器或创建轮次文件。执行时再次校验。预检拒绝后可修正，发生运行故障、人工停止或超时后必须重新授权。重发同一请求必须使用原请求编号和原参数。Python 逐步调用允许显式传入 `request_id`，省略时每次生成新编号。
 
@@ -394,9 +419,9 @@ finally:
 ## 实机开放与局限
 
 - 人工配置有限的通信超时、固定源及测量量程、单一互补直流测量功能。2400 关闭保护与量程联动。先核对负载、保护与关断路径。模式切换也须核对各自配置。真机每个模式还须人工填写按当前分辨率与噪声确认的 `change_threshold`。没有验证过的阈值不会自动套用。
-- 人工在场另行批准后，通过 `host.preview(limits, supervised=True)`、`host.authorize(review)` 和 `Client.operator(session)` 做本进程验收。此模式不创建网络端口或凭据。逐项核实整轮与逐步路径、命令间隔、实际读数、保护和触发查询、越界拒绝、人工收回、回零、输出开关回读、数据完整性。记录型号、模式、负载、参数和结果。此操作不会自动放行。
-- 人工持有验收记录后，将 `acceptance={(型号字符串, 模式): 验收记录引用}` 传给 `Host`。引用由人工背书，程序校验型号、模式与非空引用，不鉴定报告真实性。相同组合可复用，每次实验仍独立交接。仅在已知不支持触发查询且有依据时，人工才可同时指定 `unsupported={模式: 依据}` 和该模式的 `allow_unknown_trip=True`。查询中断不会启用例外。
+- 开发阶段可在人工在场并批准后，通过 `host.preview(limits, supervised=True)`、`host.authorize(review)` 和 `Client.operator(session)` 做本进程验收。此模式不创建网络端口或凭据。逐项核实整轮与逐步路径、命令间隔、实际读数、保护和触发查询、越界拒绝、人工收回、回零、输出开关回读、数据完整性。记录型号、模式、负载、参数和结果。此操作不会自动放行。
+- 日常实验直接使用 `host.preview(limits)`，核对后由人工调用 `host.authorize(review)`。仅在已知不支持触发查询且有依据时，人工才可同时指定 `unsupported={模式: 依据}` 和该模式的 `allow_unknown_trip=True`。查询中断不会启用例外。
 - 控制端仅监听本机，凭据保存在临时文件，撤销时作废。库级独占仅覆盖同进程、受保护的封装及可识别的 VISA 地址。原始驱动句柄、其他进程、地址别名和任意代码不受完整隔离。驱动卡死、进程崩溃或硬件断联时无法保证软件及时关断。
-- 适配命令核对可参阅 [2400 手册](https://download.tek.com/manual/2400S-900-01_K-Sep2011_User.pdf)、[2450 手册](https://download.tek.com/manual/2450-901-01_D_May_2015_Ref.pdf) 和 [6430 手册](https://download.tek.com/manual/6430-901-01F_Jan2008_Ref.pdf)。具体固件、命令支持、回读精度和关断仍需逐机验收。
+- 适配命令核对可参阅 [2400 手册](https://download.tek.com/manual/2400S-900-01_K-Sep2011_User.pdf)、[2450 手册](https://download.tek.com/manual/2450-901-01_D_May_2015_Ref.pdf) 和 [6430 手册](https://download.tek.com/manual/6430-901-01F_Jan2008_Ref.pdf)。开发时核对固件兼容性、命令支持、回读精度和关断行为。
 
 运行 `pyflexlab-ai --help` 或 `python -m pyflexlab_ai --help`。完整 Agent 步骤见 [SKILL.md](../SKILL.md)。安装包内可用 `importlib.resources.files("pyflexlab.ai") / "skills" / "pyflexlab-measure"` 定位 Skill 目录。

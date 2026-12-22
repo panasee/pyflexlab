@@ -174,7 +174,7 @@ class MeasureFlow(LegacyMeasureFlow):
     def launch_agent_gui(self, *, acceptance=None, unsupported=None):
         """Open the operator panel for loaded instruments. Keep this process alive.
 
-        Pass existing validation references keyed by (model, capability).
+        No validation records are required. Older calls may still pass acceptance.
         Unsupported trip-query evidence uses (model, mode) keys. Reopening
         returns the same live panel. Close it before changing evidence.
         """

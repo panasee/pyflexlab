@@ -10,7 +10,7 @@ from ..equip_wrapper.meters import (
     WrapperSR830, WrapperSR830Aux, WrapperSR860, WrapperSR860Aux,
 )
 from ..equip_wrapper.simulated import SimITC, SimMag
-from .iv import LONG, SMU, finite, flag, steps
+from .iv import LONG, SMU, finite, flag
 from .policy import OTHER, UNIT, common_limits, fields, label, number, require, within_step
 
 # Model, readable quantity, unit. A 6221 setpoint is not a measurement.
@@ -32,6 +32,46 @@ PROFILES = {
 }
 SINE = {"SR830": (0.004, 5), "SR860": (1e-9, 2)}
 WAVES = {"sine": math.sqrt(2), "square": 1., "ramp": math.sqrt(3)}
+# Ranges accepted by the instrument drivers, which otherwise silently clamp.
+MAX_HZ = {"SR830": 102000, "SR860": 500000, "6221": 100000}
+AC_KEYS = ("frequency", "waveform", "duty", "offset")
+
+
+def _offset_grid(value):
+    # SR860 DC resolution: three digits or 0.1 mV, whichever is coarser.
+    # Express increments in integer units of 0.1 mV.
+    return 100 if abs(value) > 1 else 10 if abs(value) > .1 else 1
+
+
+def _check_peak(limits, rms, offset):
+    require(abs(offset) <= 5 and abs(offset) + math.sqrt(2)*rms <= limits["max_peak"],
+            "peak_limit_exceeded")
+
+
+def check_ac_request(device, data):
+    """Validate runtime settings without touching hardware on the request thread."""
+    model, limits = device.model, device.limits
+    require(model in MAX_HZ and limits.get("amplitude"), "ac_source_required")
+    if "offset" in data:
+        require(model == "SR860" and "max_peak" in limits, "dynamic_offset_required")
+    if "max_peak" in limits:
+        offset = number(data.get("offset", device.offset), "offset")
+        _check_peak(limits, number(data["value"], "value"), offset)
+        grid = _offset_grid(offset)
+        require(offset == round(offset * 10000 / grid) * grid / 10000, "invalid_offset_resolution")
+        require(limits["max_offset_step"] >= grid / 10000, "offset_step_below_resolution")
+    if "frequency" in data:
+        hz = number(data["frequency"], "frequency", positive=True)
+        require(.001 <= hz <= MAX_HZ[model], "invalid_frequency")
+        require("frequency" not in limits, "fixed_frequency")
+    if "waveform" in data or "duty" in data:
+        require(model == "6221" and limits["waveform"] == "ac", "ac_waveform_required")
+        wave = data.get("waveform", device.waveform)
+        require(isinstance(wave, str) and wave in device.config["waveforms"],
+                "invalid_waveform")
+        if "duty" in data:
+            require(wave in ("square", "ramp") and 0 < number(data["duty"], "duty") < 100,
+                    "invalid_duty")
 
 
 def channel(meter):
@@ -47,7 +87,7 @@ def bus_for(meter):
     return meter if bus is None else bus
 
 
-def profile(meter, limits, evidence, supervised):
+def profile(meter, limits, acceptance):
     model, read, unit = PROFILES[type(meter)]
     require(isinstance(limits, dict))
     limits = limits.copy()
@@ -64,19 +104,20 @@ def profile(meter, limits, evidence, supervised):
         require(isinstance(spec, dict) and isinstance(mode, str))
         require(model in (*SINE, "6221", "B2902B"), "read_only")
         require(mode in OTHER, "invalid_modes")
-        optional = ["call_hold_s", "transition"]
+        optional = ["call_hold_s", "transition", "allow_pulse"]
         keys = ["lower", "upper", "max_step"]
         if model in SINE:
-            keys += ["frequency", "allow_no_compliance", "allow_residual"]
+            keys += ["allow_no_compliance", "allow_residual"]
+            optional.append("frequency")
             if model == "SR860":
-                keys += ["offset"]
+                keys += ["offset"] if "offset" in spec else ["max_peak", "max_offset_step"]
         else:
             keys += ["compliance"]
         if model == "6221":
             keys += ["waveform"]
             if spec.get("waveform") != "dc":
-                keys += ["frequency"]
-                if spec.get("waveform") != "sine":
+                optional.append("frequency")
+                if spec.get("waveform") in ("square", "ramp"):
                     keys += ["duty"]
         fields(spec, keys, optional)
         spec = spec.copy()
@@ -85,6 +126,7 @@ def profile(meter, limits, evidence, supervised):
         require(lo < hi and math.isfinite(hi-lo) and step >= max(math.ulp(lo), math.ulp(hi)),
                 "invalid_bounds")
         require(type(spec.get("transition", False)) is bool, "invalid_flag")
+        require(type(spec.get("allow_pulse", False)) is bool, "invalid_flag", field="allow_pulse")
         require(lo <= 0 <= hi or spec.get("transition"), "confirm_zero_transition")
         if "call_hold_s" in spec:
             number(spec["call_hold_s"], "call_hold_s", positive=True)
@@ -101,8 +143,10 @@ def profile(meter, limits, evidence, supervised):
             require(mode == "curr" and 0.1 <= spec["compliance"] <= 105 and
                     -0.105 <= lo < hi <= 0.105, "invalid_6221_limits")
             if capability != "dc":
-                require(isinstance(capability, str) and capability in WAVES and lo >= 0
-                        and 0.001 <= spec["frequency"] <= 1e5, "invalid_waveform")
+                require(isinstance(capability, str) and capability in ("ac", *WAVES) and lo >= 0,
+                        "invalid_waveform")
+                if "frequency" in spec:
+                    require(0.001 <= spec["frequency"] <= 1e5, "invalid_waveform")
                 if "duty" in spec:
                     require(0 < number(spec["duty"], "duty") < 100, "invalid_duty")
                 require(hi >= 2e-12, "below_driver_floor")
@@ -114,10 +158,17 @@ def profile(meter, limits, evidence, supervised):
                     step >= (0.002 if model == "SR830" else floor), "invalid_sine_limits")
             require(spec["allow_no_compliance"] is True and spec["allow_residual"] is True,
                     "confirm_lockin_output")
-            offset = number(spec.get("offset", 0), "offset")
-            require(abs(offset) <= 5 and (model != "SR860" or abs(offset)+math.sqrt(2)*hi <= 6),
-                    "invalid_offset")
-            spec.update(amplitude="rms", floor=floor, offset=offset)
+            if "max_peak" in spec:
+                peak = number(spec["max_peak"], "max_peak", positive=True)
+                require(math.sqrt(2)*max(lo, floor) <= peak <= 6, "invalid_peak_limit")
+                require(number(spec["max_offset_step"], "max_offset_step") >= .0001,
+                        "offset_step_below_resolution")
+            else:
+                offset = number(spec.get("offset", 0), "offset")
+                require(abs(offset) <= 5 and (model != "SR860" or abs(offset)+math.sqrt(2)*hi <= 6),
+                        "invalid_offset")
+                spec["offset"] = offset
+            spec.update(amplitude="rms", floor=floor)
             if model == "SR830":
                 require(math.isclose(round(step*500)/500, step), "step_requires_2mV_grid")
         spec.update(unit=UNIT[mode], transition_bounds=[min(0, lo), max(0, hi)])
@@ -125,15 +176,17 @@ def profile(meter, limits, evidence, supervised):
     else:
         require(read is not None, "source_mode_required")
     key = (model, capability)
-    record = None
-    if model not in ("SimITC", "SimMag"):
-        if supervised:
-            record = "operator-only validation"
-        else:
-            require(key in evidence, "not_verified", model=model, mode=capability)
-            record = label(evidence[key])
+    if model == "6221" and capability == "ac":
+        # Preserve narrower AC grants from notebooks that supplied a waveform subset.
+        records = {wave: label(acceptance[model, wave])
+                   for wave in WAVES if (model, wave) in acceptance}
+        options["waveforms"] = list(records or WAVES)
+        if records:
+            options["acceptance"] = records
+    elif key in acceptance:
+        options["acceptance"] = label(acceptance[key])
     return dict(options, model=model, direct_only=True, read=read, read_unit=unit,
-                channel=channel(meter), capability=capability, acceptance=record)
+                channel=channel(meter), capability=capability)
 
 
 def angle(probe):
@@ -219,11 +272,14 @@ class Device(SMU):
                       setpoint=self.level if self.mode else None, readback="setpoint" if self.mode else None)
         if self.limits.get("amplitude"):
             result["amplitude"] = self.limits["amplitude"]
+            result["frequency"] = self.frequency
             if self.model == "6221":
-                result.update(peak_A=self.level, peak_to_peak_A=2*self.level,
-                              rms_A=self.level / WAVES[self.limits["waveform"]])
+                result.update(waveform=self.waveform, peak_A=self.level, peak_to_peak_A=2*self.level,
+                              rms_A=self.level / WAVES[self.waveform])
+                if self.waveform in ("square", "ramp"):
+                    result["duty"] = self.duty
             else:
-                result.update(rms_V=self.level, offset_V=self.limits["offset"])
+                result.update(rms_V=self.level, offset_V=self.offset)
         return result
 
     def monitor(self):
@@ -264,18 +320,34 @@ class Device(SMU):
         self.level = level
         self.output = "logical_off" if self.model in SINE else "off"
 
-    def move(self, mode, goal):
+    def move(self, mode, goal, *, pulse=False, **settings):
         self.monitor()
+        if settings:
+            check_ac_request(self, dict(settings, value=goal))
+            self._apply_ac(settings)
+            self.monitor()
+            for key, expected in settings.items():
+                actual = self.report()[key]
+                if key == "waveform":
+                    require(actual == expected, "waveform_unconfirmed")
+                else:
+                    require(math.isclose(actual, expected, rel_tol=1e-9), "setting_unconfirmed",
+                            field=key, expected=expected, actual=actual)
         if self.output != "on":
             self.output = "unknown"
             self.io(self._enable)
             self._verify_on(self.level)
             self.output = "on"
-        self._ramp(goal)
+        self._ramp(goal, pulse=pulse)
         return self.report()
 
-    def _ramp(self, goal):
-        for value in steps(self.level, goal, self.limits["max_step"]):
+    def confirm_step(self, value):
+        self._verify_on(value)
+        if not self.cleaning:
+            self.progress()
+
+    def _ramp(self, goal, *, pulse=False):
+        for value in self._output_steps(goal, pulse):
             # SR830 uses a 2 mV grid. Do not issue unrepresentable steps.
             if self.model == "SR830":
                 value = round(value * 500) / 500
@@ -284,12 +356,11 @@ class Device(SMU):
             elif self.model == "6221":
                 value = float(f"{value:.6g}")
             rounding = math.ulp(value) + math.ulp(self.level)
-            if not within_step(value - self.level, self.limits["max_step"] + rounding):
+            if not pulse and not within_step(value - self.level, self.limits["max_step"] + rounding):
                 raise RuntimeError("Step exceeds authorization")
-            self.write(value)
-            self._verify_on(value)
-            if not self.cleaning:
-                self.progress()
+            if "max_peak" in self.limits:
+                _check_peak(self.limits, value, self.offset)
+            self._write_step(value, pulse)
 
     def _write_level(self, value):
         self.io(self._set, value)
@@ -301,6 +372,8 @@ class Device(SMU):
         try:
             try:
                 if self.output == "on" and self.io(self._enabled):
+                    if self._pulse_target is not None and self.io(self._level) == self._pulse_target:
+                        self.level = self._pulse_target
                     self._verify_on(self.level)
                     self._ramp(self.limits.get("floor", 0))
             finally:
@@ -353,10 +426,59 @@ class B2902(Device):
 
 
 class Lockin(Device):
+    offset = 0.
+
     def _settings(self):
-        require(self.driver.frequency == self.limits["frequency"], "frequency_changed")
+        self.frequency = finite(self.driver.frequency)
+        if "frequency" in self.limits:
+            require(self.frequency == self.limits["frequency"], "frequency_changed")
         if self.model == "SR860":
-            require(self.driver.sine_dc_level == self.limits["offset"], "offset_changed")
+            expected = self.limits.get("offset", self.offset)
+            require(finite(self.driver.sine_dc_level) == expected, "offset_changed")
+            self.offset = expected
+
+    def _set_offset(self, value):
+        def write_and_verify():
+            # Keep the confirmed level available to shutdown even if stopped during a write.
+            self.driver.sine_dc_level = value
+            require(finite(self.driver.sine_dc_level) == value, "offset_unconfirmed")
+            self.offset = self.meter.info_dict["sine_dc_level"] = value
+        self.io(write_and_verify)
+
+    def _ramp_offset(self, goal):
+        grid = max(_offset_grid(self.offset), _offset_grid(goal))
+        step = self.limits["max_offset_step"]
+        stride = int(min(step, 10) * 10000 / grid) * grid
+        require(stride > 0, "offset_step_below_resolution")
+        pos, end = round(self.offset * 10000), round(goal * 10000)
+        direction = 1 if end > pos else -1
+        while pos != end:
+            # Align intermediate values toward the starting point, never past the step.
+            pos = (end if abs(end-pos) <= stride else
+                   direction * ((direction*pos + stride) // grid * grid))
+            value = pos / 10000
+            if not self.cleaning:
+                _check_peak(self.limits, self.level, value)
+            self._timed_write(self._set_offset, value)
+            if not self.cleaning:
+                self._verify_on(self.level)
+                self.progress()
+
+    def move(self, mode, goal, *, pulse=False, **settings):
+        if "max_peak" not in self.limits:
+            return super().move(mode, goal, pulse=pulse, **settings)
+        check_ac_request(self, dict(settings, value=goal))
+        offset = settings.pop("offset", self.offset)
+        # Reduce AC before increasing DC, and reduce DC before increasing AC.
+        super().move(mode, min(self.level, goal), pulse=pulse, **settings)
+        self._ramp_offset(offset)
+        self._ramp(goal, pulse=pulse)
+        return self.report()
+
+    def _apply_ac(self, settings):
+        internal = "Internal" if self.model == "SR830" else "INT"
+        require(self.io(lambda: self.driver.reference_source) == internal, "internal_reference_required")
+        self.io(setattr, self.driver, "frequency", settings["frequency"])
 
     def _protection(self):
         # Neither sine output supports a current compliance setting.
@@ -376,8 +498,15 @@ class Lockin(Device):
 
     def _disable(self):
         # Both wrappers request zero. Read back the residual, never claim isolation.
-        self.meter.output_switch("off")
-        self.meter.output_target = 0
+        try:
+            self.meter.output_switch("off")
+            self.meter.output_target = 0
+        finally:
+            if "max_peak" in self.limits:
+                # A stop may have interrupted a write before its readback.
+                self.offset = finite(self.driver.sine_dc_level)
+                self._ramp_offset(0)
+                require(finite(self.driver.sine_dc_level) == 0, "offset_unconfirmed")
 
 
 class CurrentSource(Device):
@@ -396,12 +525,31 @@ class CurrentSource(Device):
                 "configured_range_exceeded")
         if self.ac:
             require(finite(d.source_current) == 0, "zero_dc_required")
-            require(d.waveform_function == self.limits["waveform"] and
-                    d.waveform_frequency == self.limits["frequency"] and
-                    d.waveform_offset == 0 and d.waveform_ranging == "fixed" and
+            wave = d.waveform_function
+            if self.limits["waveform"] == "ac":
+                require(wave in self.config["waveforms"], "invalid_waveform")
+            else:
+                require(wave == self.limits["waveform"], "waveform_changed")
+            require(d.waveform_offset == 0 and d.waveform_ranging == "fixed" and
                     not flag(d.waveform_external_trigger), "waveform_changed")
-            if "duty" in self.limits:
-                require(d.waveform_dutycycle == self.limits["duty"], "duty_changed")
+            self.frequency = finite(d.waveform_frequency)
+            if "frequency" in self.limits:
+                require(self.frequency == self.limits["frequency"], "frequency_changed")
+            if wave in ("square", "ramp"):
+                duty = finite(d.waveform_dutycycle)
+                require(0 < duty < 100, "invalid_duty")
+                if "duty" in self.limits:
+                    require(duty == self.limits["duty"], "duty_changed")
+                self.duty = duty
+            self.waveform = wave
+
+    def _apply_ac(self, settings):
+        if "waveform" in settings and self.waveform != settings["waveform"]:
+            self.io(setattr, self.driver, "waveform_function", settings["waveform"])
+        if "duty" in settings:
+            self.io(setattr, self.driver, "waveform_dutycycle", settings["duty"])
+        if "frequency" in settings:
+            self.io(setattr, self.driver, "waveform_frequency", settings["frequency"])
 
     def _condition(self, name):
         status = int(self.driver.ask(f":STAT:{name}:COND?"))

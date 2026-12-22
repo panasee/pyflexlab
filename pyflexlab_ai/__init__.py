@@ -59,6 +59,10 @@ class Client:
     def capabilities(self):
         return self.call("capabilities")
 
+    def set_session_limits(self, changes, *, user_approved):
+        """After explicit user approval, update the idle grant and future Host previews."""
+        return self.call("set-session-limits", dict(changes=changes, user_approved=user_approved))
+
     def heartbeat(self):
         return self.call("heartbeat")
 
@@ -114,15 +118,25 @@ class Direct:
             data["auto_analysis"] = self.auto_analysis
         opened = self._command("begin", self.request_id, **data)
         self.id, self.archive = opened.id, opened.archive
+        self._ended = False
         return self
 
+    def end(self, *, hold_value=None, request_id=None):
+        """Finish this round, optionally holding an active source within its grant."""
+        options = {} if hold_value is None else {"hold_value": hold_value}
+        reply = self._command("end", request_id, id=self.id, **options)
+        self._ended = True
+        return reply
+
     def __exit__(self, typ, value, traceback):
+        if self._ended:
+            return
         if typ is None:
-            self._command("end", None, id=self.id)
+            self.end()
         elif isinstance(value, RequestError):
             # A policy rejection must leave the grant usable for corrected requests.
             try:
-                self._command("end", None, id=self.id)
+                self.end()
             except (OSError, RequestError) as exc:
                 value.add_note(f"End unconfirmed: {exc}")
         else:
@@ -134,17 +148,25 @@ class Direct:
     def _source(self, action, value, mode, amplitude, request_id, **options):
         if amplitude is not None:
             options["amplitude"] = amplitude
-        return self._command(action, request_id, id=self.id, mode=mode, value=value, **options)
+        return self._command(action, request_id, id=self.id, mode=mode, value=value,
+                             **{k: v for k, v in options.items() if v is not None})
 
-    def ramp_output(self, value, *, type_str, amplitude=None, request_id=None):
-        return self._source("ramp", value, type_str, amplitude, request_id)
+    def ramp_output(self, value, *, type_str, amplitude=None, request_id=None,
+                    frequency=None, waveform=None, duty=None, offset=None):
+        return self._source("ramp", value, type_str, amplitude, request_id,
+                            frequency=frequency, waveform=waveform, duty=duty, offset=offset)
 
-    def uni_output(self, value, *, type_str, amplitude=None, request_id=None):
-        return self._source("source", value, type_str, amplitude, request_id)
+    def uni_output(self, value, *, type_str, amplitude=None, request_id=None,
+                   frequency=None, waveform=None, duty=None, offset=None, pulse=None):
+        """Set one level. With permission, pulse=True requests one direct pulse edge."""
+        return self._source("source", value, type_str, amplitude, request_id,
+                            frequency=frequency, waveform=waveform, duty=duty, offset=offset, pulse=pulse)
 
-    def sample_at(self, value, *, type_str, wait_s=0, amplitude=None, request_id=None):
-        """Ramp, optionally settle, then sample in a single operation."""
-        return self._source("sample-at", value, type_str, amplitude, request_id, wait_s=wait_s)
+    def sample_at(self, value, *, type_str, wait_s=0, amplitude=None, request_id=None,
+                  frequency=None, waveform=None, duty=None, offset=None, pulse=None):
+        """Ramp or request an authorized pulse edge, optionally settle, then sample."""
+        return self._source("sample-at", value, type_str, amplitude, request_id, wait_s=wait_s,
+                            frequency=frequency, waveform=waveform, duty=duty, offset=offset, pulse=pulse)
 
     def read(self, quantity, *, request_id=None):
         """Return the timestamped sample and status, or an explicit missing ID."""

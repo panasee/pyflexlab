@@ -24,6 +24,11 @@ def main(argv=None):
     setup.add_argument("--structured-only", action="store_true", help="Omit Python Kernel tools")
     for name in ("capabilities", "heartbeat", "end-session"):
         root.add_parser(name)
+    limits = root.add_parser("set-session-limits", help="Only after explicit user approval")
+    limits.add_argument("--user-approved", action="store_true", required=True)
+    for key in ("max-points", "max-rounds", "max-remeasures", "max-wait-s", "stall-s"):
+        limits.add_argument("--" + key, type=float if key.endswith("-s") else int,
+                            default=argparse.SUPPRESS)
     for name in ("status", "result", "analysis", "stop"):
         root.add_parser(name).add_argument("id")
     root.add_parser("compare").add_argument("ids", nargs="+")
@@ -40,10 +45,20 @@ def main(argv=None):
         if name == "begin":
             cmd.add_argument("--auto-analysis", action=argparse.BooleanOptionalAction,
                              default=argparse.SUPPRESS)
+        if name == "end":
+            cmd.add_argument("--hold-value", type=float, default=argparse.SUPPRESS,
+                             help="Authorized between-round setpoint in V or A")
         if name in ("ramp", "source", "sample-at"):
             cmd.add_argument("mode", choices=("volt", "curr"))
             cmd.add_argument("value", type=float)
             cmd.add_argument("--amplitude", choices=("peak", "rms"), default=argparse.SUPPRESS)
+            cmd.add_argument("--frequency", type=float, default=argparse.SUPPRESS, help="AC frequency in Hz")
+            cmd.add_argument("--offset", type=float, default=argparse.SUPPRESS, help="SR860 DC offset in V")
+            cmd.add_argument("--waveform", choices=("sine", "square", "ramp"), default=argparse.SUPPRESS)
+            cmd.add_argument("--duty", type=float, default=argparse.SUPPRESS, help="6221 duty in percent")
+        if name in ("source", "sample-at"):
+            cmd.add_argument("--pulse", action="store_true", default=argparse.SUPPRESS,
+                             help="Request one authorized pulse edge without intermediate steps")
         if name == "sample-at":
             cmd.add_argument("--wait-s", type=float, default=0)
         elif name == "sense":
@@ -64,6 +79,9 @@ def main(argv=None):
     if not path:
         parser.error("Provide --session or PYFLEXLAB_AI_SESSION")
     action = data.pop("action")
+    if action == "set-session-limits":
+        approved = data.pop("user_approved")
+        data = dict(changes=data, user_approved=approved)
     if action == "direct":
         action = data.pop("op")
         if action == "status":

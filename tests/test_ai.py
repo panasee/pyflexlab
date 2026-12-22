@@ -76,6 +76,36 @@ def test_review_and_defaults(tmp_path, meter):
     assert not (tmp_path / "AI").exists()
 
 
+def test_temporary_session_limits(start, tmp_path, monkeypatch):
+    import importlib
+    import subprocess
+    import sys
+    policy = importlib.import_module("pyflexlab.ai.policy")
+    monkeypatch.setattr(policy, "_process_limits", {})
+    s, c = start()
+    changes = dict(max_rounds=14, max_points=6000, max_remeasures=3, stall_s=1200, max_wait_s=5)
+    assert c.set_session_limits(changes, user_approved=False).error == "user_approval_required"
+    for bad in (dict(max_points=0), dict(max_wait_s=-1), dict(max_points=True),
+                dict(heartbeat_s=1), dict(min_interval_s=.1), dict(upper=5), dict(hold_s=10)):
+        assert not c.set_session_limits(bad, user_approved=True).ok
+    with c.direct("smu"):
+        assert c.set_session_limits(changes, user_approved=True).error == "busy"
+    assert not c.preflight(plan(.1, wait_s=1)).ok
+    assert c.set_session_limits(changes, user_approved=True).process_overrides == changes
+    assert c.preflight(plan(.1, wait_s=1)).ok
+    assert c.capabilities().remaining == 14
+    s.reclaim()
+    future = Host(project=tmp_path, instrument=SimMeter()).preview(limits())
+    assert all(future[k] == v for k, v in changes.items())
+    assert Host(project=tmp_path, instrument=SimMeter()).preview(limits(max_points=1))["max_points"] == 1
+    assert json.loads((s.folder / "session.json").read_text())["limits"]["limit_changes"][0]["changes"] == changes
+    subprocess.run([sys.executable, "-B", "-c", """
+from pyflexlab.ai.policy import common_limits
+limits = common_limits(dict(modes={}))
+assert [limits[k] for k in ("max_rounds", "max_points", "max_remeasures", "stall_s", "max_wait_s")] == [10, 5000, 1, 600, 0]
+"""], check=True, timeout=60)
+
+
 def test_manual_isolation(start, meter, tmp_path):
     s, c = start()
     other = SimMeter(sense_model=lambda: 4.2)
@@ -164,6 +194,69 @@ def test_direct(start):
     metadata = json.loads((s.folder / d.id / "metadata.json").read_text())
     assert metadata["commands"][-1]["response"]["status"]["output"] == "off"
     assert c.preflight(plan(0)).error == "round_limit"
+
+
+def test_pulse_is_per_mode_and_per_edge(start, meter, monkeypatch):
+    cfg = limits()
+    cfg["modes"]["volt"].update(allow_pulse=True, call_hold_s=2)
+    cfg["modes"]["curr"] = dict(lower=-.01, upper=.01, compliance=1, max_step=.001)
+    writes, original = [], meter.uni_output
+
+    def record(value, **kwargs):
+        writes.append(value)
+        return original(value, **kwargs)
+
+    monkeypatch.setattr(meter, "uni_output", record)
+    s, c = start(cfg)
+    with c.direct("smu") as d:
+        with pytest.raises(RequestError, match="pulse_not_allowed"):
+            d.uni_output(.004, type_str="curr", pulse=True)
+        with pytest.raises(RequestError, match="invalid_flag"):
+            d.uni_output(.4, type_str="volt", pulse=1)
+        with pytest.raises(RequestError, match="out_of_range"):
+            d.uni_output(1.1, type_str="volt", pulse=True)
+        with pytest.raises(RequestError, match="use_ramp"):
+            d.uni_output(.4, type_str="volt")
+        assert not writes and not s.rounds
+        d.ramp_output(.4, type_str="volt")
+        assert writes == pytest.approx([.1, .2, .3, .4])
+        writes.clear()
+        sample = d.sample_at(-.4, type_str="volt", pulse=True, request_id="edge")
+        assert sample.reading == -.04
+        d.sample_at(-.4, type_str="volt", pulse=True, request_id="edge")
+        assert writes == [-.4]
+        with pytest.raises(RequestError, match="use_ramp"):
+            d.uni_output(.4, type_str="volt")
+        d.uni_output(.4, type_str="volt", pulse=True)
+        assert writes == [-.4, .4]
+        writes.clear()
+    assert writes == pytest.approx([.3, .2, .1, 0])
+    assert s.smu.output == "off"
+    assert c.result(d.id).commands[1]["arguments"]["pulse"] is True
+    assert not c.preflight(plan(.4, pulse=True)).ok
+    writes.clear()
+    finish(c, c.start(plan(.4), request_id="scan"))
+    assert writes == pytest.approx([.1, .2, .3, .4, .3, .2, .1, 0])
+
+
+def test_pulse_interrupted_write_ramps_down(start, meter, monkeypatch):
+    cfg = limits()
+    cfg["modes"]["volt"].update(allow_pulse=True)
+    writes, original = [], meter.uni_output
+
+    def interrupt(value, **kwargs):
+        original(value, **kwargs)
+        writes.append(value)
+        if len(writes) == 1:
+            s.reclaim(wait=False)
+
+    monkeypatch.setattr(meter, "uni_output", interrupt)
+    s, c = start(cfg)
+    run = c.call("begin", dict(instrument="smu"))
+    reply = c.call("source", dict(id=run.id, mode="volt", value=.4, pulse=True))
+    assert reply.error == "revoked" and s.closed.wait(2)
+    assert writes == pytest.approx([.4, .3, .2, .1, 0])
+    assert not s.alerts and s.smu.output == "off"
 
 
 def test_direct_no_hold_and_switch(start):
@@ -255,6 +348,7 @@ def test_hold_deadlines(start):
     config = limits()
     config["modes"]["volt"].update(call_hold_s=0.22, hold_value=0.2, hold_s=0.25)
     s, c = start(config)
+    assert c.preflight(plan(0, hold_value=.3)).error == "fixed_hold_value"
     with c.direct("smu") as d:
         d.ramp_output(0.1, type_str="volt", request_id="first")
         deadline = s.hold
@@ -271,6 +365,46 @@ def test_hold_deadlines(start):
     assert c.result(d.id).final["output"] == "on"
     until(lambda: s.smu.output == "off")
     assert c.heartbeat().ok
+
+
+def test_agent_selects_hold_within_source_limits(start):
+    cfg = limits()
+    cfg["modes"]["volt"].update(call_hold_s=2, hold_s=.3)
+    s, c = start(cfg)
+    for bad in (1.01, -1.01, True, None):
+        assert not c.preflight(plan(.1, hold_value=bad)).ok
+    assert not c.start(plan(.1, hold_value=.2, hold_s=60), request_id="bad").ok
+    assert not s.runs
+    result = finish(c, c.start(plan(.1, hold_value=-.3), request_id="hold"))
+    assert result.final["output"] == "on" and result.final["setpoint"] == -.3
+    until(lambda: s.smu.output == "off" and not s.job)
+    with c.direct("smu") as d:
+        d.ramp_output(.1, type_str="volt")
+        with pytest.raises(RequestError, match="out_of_range"):
+            d.end(hold_value=1.1)
+        assert d.get_output_status()["setpoint"] == .1
+        assert d.end(hold_value=0).status["output"] == "on"
+    assert s.smu.level == 0
+    assert c.result(d.id).commands[-1]["arguments"]["hold_value"] == 0
+    with c.direct("smu") as d:
+        d.ramp_output(.2, type_str="volt")
+    assert s.smu.output == "off"
+    assert finish(c, c.start(plan(.1), request_id="default")).final["output"] == "off"
+
+
+def test_hold_cannot_reenable_or_bypass_grant(start):
+    cfg = limits()
+    cfg["modes"]["volt"]["call_hold_s"] = 2
+    s, c = start(cfg)
+    assert c.preflight(plan(.1, hold_value=0)).error == "hold_not_allowed"
+    with c.direct("smu") as d:
+        d.ramp_output(.1, type_str="volt")
+        with pytest.raises(RequestError, match="hold_not_allowed"):
+            d.end(hold_value=.1)
+        d.output_switch("off")
+        with pytest.raises(RequestError, match="hold_requires_active_source"):
+            d.end(hold_value=0)
+    assert s.smu.output == "off"
 
 
 def test_stall_while_driver_blocked(start, meter):
@@ -422,10 +556,8 @@ def test_driver_contract(tmp_path, start, model, mode):
     spec = dict(lower=-1, upper=1, max_step=0.1, compliance=0.3,
                 change_threshold=0.01, call_hold_s=1)
     config = limits(modes={mode: spec})
-    with pytest.raises(Rejected, match="not_verified"):
-        start(config, device=obj)
-    assert not d.events
-    s, c = start(config, device=obj, acceptance={(model, mode): "test only"})
+    s, c = start(config, device=obj)
+    assert "acceptance" not in c.capabilities().limits["modes"][mode]
     with c.direct("smu") as smu:
         with pytest.raises(RequestError):
             smu.sense(d.other)
@@ -449,6 +581,8 @@ def test_supervised(tmp_path):
     obj = fake("2400", "volt")
     host = Host(project=tmp_path, instrument=obj)
     config = limits()
+    with pytest.raises(Rejected, match="confirm_threshold"):
+        host.preview(config)
     config["modes"]["volt"]["change_threshold"] = 0.1
     s = host.authorize(host.preview(config, supervised=True))
     try:
@@ -457,8 +591,7 @@ def test_supervised(tmp_path):
         assert finish(c, c.start(plan(0.2), request_id="test")).points == 1
     finally:
         s.reclaim()
-    with pytest.raises(Rejected, match="not_verified"):
-        host.preview(config)
+    assert host.preview(config)["supervised"] is False
 
 
 @pytest.mark.parametrize("outcome", ["normal", "reclaim", "trip"])
@@ -511,12 +644,13 @@ def test_parallel_manual_recording(start, tmp_path, outcome, monkeypatch):
         "time", "before", "rejected", "during", "after"]
 
 
-def test_external_process(start, tmp_path):
+def test_external_process(start, tmp_path, monkeypatch):
     import subprocess
     import sys
     import os
+    monkeypatch.setattr("pyflexlab.ai.policy._process_limits", {})
     cfg = limits()
-    cfg["modes"]["volt"]["call_hold_s"] = 60
+    cfg["modes"]["volt"].update(call_hold_s=60, hold_s=3, allow_pulse=True)
     s, c = start(cfg)
     env = dict(os.environ, PYFLEXLAB_AI_SESSION=str(s.file))
     def external(*args):
@@ -549,11 +683,12 @@ def cli(*args):
     assert not code and reply["ok"], reply
     return reply
 assert cli("capabilities")["active"] == run
+assert c.set_session_limits({"max_points": 6000}, user_approved=True).error == "busy"
 cli("direct", "ramp", run, "volt", "0.1", "--request-id", "ramp")
 assert cli("direct", "sense", run, "curr", "--request-id", "first")["reading"] == 0.01
 cli("direct", "source", run, "volt", "0.2", "--request-id", "next")
-cli("direct", "off", run)
-cli("direct", "end", run)
+assert cli("direct", "source", run, "volt", "-0.5", "--pulse", "--request-id", "edge")["status"]["setpoint"] == -.5
+assert cli("direct", "end", run, "--hold-value", "-0.1")["status"]["setpoint"] == -.1
 with c.direct("smu") as smu:
     smu.ramp_output(0.1, type_str="volt")
     assert smu.sense("curr") == 0.01
@@ -565,6 +700,8 @@ r = cli("start", path, "--request-id", "recipe")["id"]
 while cli("status", r)["state"] == "running":
     time.sleep(0.01)
 assert cli("result", r)["points"] == 1
+assert cli("set-session-limits", "--max-points", "6000", "--user-approved")["ok"]
+assert c.capabilities().limits["max_points"] == 6000
 assert cli("analysis", r)["samples"] == 1
 assert len(cli("compare", run, r)["series"]) == 2
 stop.set()
@@ -632,7 +769,7 @@ def test_refuse_implicit_range_change(start, monkeypatch):
     ask = obj.meter.ask
     monkeypatch.setattr(obj.meter, "ask", lambda q: "1" if q.endswith(":RSYN?") else ask(q))
     with pytest.raises(Rejected, match="disable_compliance_range_sync"):
-        start(cfg, device=obj, acceptance={("2400", "volt"): "offline fake"})
+        start(cfg, device=obj)
     assert obj.meter.events == []
 
 

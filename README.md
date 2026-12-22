@@ -20,8 +20,8 @@ for custom condensed-matter and cryogenic measurement scripts.
 For operator-authorized multi-instrument Agent control and optional I–V sweeps,
 install the library in Conda, then run `pyflexlab-ai setup --global` once per
 user or `pyflexlab-ai setup --local` in a specific workspace.
-See the [simulation and handoff guide](docs/ai.md). Hardware access requires
-separate validation for each model and mode.
+See the [simulation and handoff guide](docs/ai.md). Each experiment requires
+operator authorization for the selected instruments and safety limits.
 
 > **Why PyFlexLab instead of plain QCoDeS/PyMeasure?** PyFlexLab keeps the
 > direct-control feel of low-level instrument work, while adding local
@@ -75,7 +75,7 @@ After loading instruments, call `panel = flow.launch_agent_gui()` to open
 the optional PyQt6 operator panel. Review limits before handing off a single
 instrument or a group, monitor heartbeats and output states, and reclaim
 control from the window. Keep the original Python process running.
-For physical instruments, supply existing validation records from Python.
+Leave faulty instruments unselected. No validation records are needed.
 See the [operator panel guide](docs/ai.md#operator-panel).
 
 ### Agent workflows introduced in 3.0
@@ -129,6 +129,28 @@ Install from PyPI when the package release is available:
 
 ```bash
 python -m pip install pyflexlab
+```
+
+### Windows setup error: Cannot link Skill (WinError 1314)
+
+If `pyflexlab-ai setup` reports `WinError 1314`, Windows denied permission to
+create the Skill directory symlink. You can retry in the same Conda environment
+without reinstalling PyFlexLab or removing any files.
+
+To keep the Skill linked to the installed package, enable **Developer Mode**
+in Windows Settings if permitted, then rerun your original setup command.
+See [Python's Windows symlink documentation](https://docs.python.org/3/library/os.html#os.symlink).
+
+To leave Windows settings unchanged, install a copy of the Skill instead.
+Run the command matching your original scope and repeat it after each PyFlexLab
+upgrade to refresh the copy.
+
+```powershell
+# For all Codex projects under your Windows account
+pyflexlab-ai setup --global --copy-skill
+
+# For the current workspace only (also applies to plain setup)
+pyflexlab-ai setup --local --copy-skill
 ```
 
 ## ⚙️ Environment Setup

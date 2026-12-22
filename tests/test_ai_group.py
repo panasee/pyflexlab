@@ -128,8 +128,7 @@ def wrapper(cls, driver, **kwargs):
 
 def supervised(tmp_path, meter, cfg):
     h = host(tmp_path, "dev", meter)
-    with pytest.raises(Rejected, match="not_verified"):
-        h.preview(cfg)
+    assert "acceptance" not in h.preview(cfg)
     s = h.authorize(h.preview(cfg, supervised=True))
     assert s.file is None
     return s, Client.operator(s)
@@ -206,12 +205,19 @@ def test_two_channels_and_trip(tmp_path):
     h = GroupHost(host(tmp_path, "a", a), host(tmp_path, "b", b))
     cfg = dict(a=limits(), b=dict(modes={"curr": dict(lower=-.01, upper=.01, max_step=.001,
                                                      compliance=1, call_hold_s=2)}, min_interval_s=.001))
+    cfg["a"]["modes"]["volt"]["allow_pulse"] = True
     s = h.authorize(h.preview(cfg, supervised=True))
     try:
         c = Client.operator(s)
         assert s.members["a"].smu.bus is s.members["b"].smu.bus
+        caps = c.capabilities().instruments
+        assert caps["a"]["native"]["shared_with"] == ["b"]
+        assert caps["b"]["native"]["shared_with"] == ["a"]
         d1, d2 = c.direct("a").__enter__(), c.direct("b").__enter__()
-        assert d1.sample_at(.4, type_str="volt").reading == .0002
+        assert c.capabilities().instruments["a"]["native"]["host_busy"]
+        assert d1.sample_at(.4, type_str="volt", pulse=True).reading == .0002
+        with pytest.raises(RequestError, match="pulse_not_allowed"):
+            d2.sample_at(.002, type_str="curr", pulse=True)
         assert d2.sample_at(.002, type_str="curr").reading == .02
         assert a.meter.output() and b.meter.output()
         b.meter.source_voltage_compliance_tripped(True)
@@ -226,6 +232,7 @@ class Sine:
     def __init__(self, floor):
         self.adapter = NS(connection=NS(timeout=3000))
         self.frequency, self.sine_dc_level = 173, 0
+        self.reference_source = "Internal" if floor == .004 else "INT"
         self.floor = self.level = floor
         self.commands = []
 
@@ -258,7 +265,7 @@ class Sine:
 def test_lockin_rms_and_logical_off(tmp_path, cls, floor):
     driver = Sine(floor)
     meter = wrapper(cls, driver)
-    spec = dict(lower=0, upper=.1, frequency=173, max_step=.02, call_hold_s=1,
+    spec = dict(lower=0, upper=.1, max_step=.02, call_hold_s=1,
                 allow_residual=True, allow_no_compliance=True)
     if cls is WrapperSR860:
         spec.update(offset=0)
@@ -272,12 +279,29 @@ def test_lockin_rms_and_logical_off(tmp_path, cls, floor):
             point = d.sample_at(.04, type_str="volt", amplitude="rms")
             assert point.reading["R"] == 5 and point.sample["setpoint"] == .04
             assert point.status["rms_V"] == .04
+            driver.frequency = 317
+            assert d.read("lockin").reading["X"] == 3
+            adjusted = d.sample_at(.04, type_str="volt", amplitude="rms", frequency=319)
+            assert adjusted.source["frequency"] == driver.frequency == 319
             status = d.output_switch("off").status
             assert driver.commands[-1] == 0 and status["output"] == "logical_off"
             assert status["rms_V"] == floor
         assert c.analysis(d.id).statistics["X"]["mean"] == 3
     finally:
         s.reclaim()
+
+
+@pytest.mark.parametrize("extra,reason", [
+    (dict(frequency=174, offset=0), "frequency_changed"),
+    (dict(offset=.01), "offset_changed"),
+])
+def test_lockin_explicit_settings_are_checked(tmp_path, extra, reason):
+    h = host(tmp_path, "dev", wrapper(WrapperSR860, Sine(1e-9)))
+    spec = dict(lower=0, upper=.1, max_step=.02,
+                allow_residual=True, allow_no_compliance=True, **extra)
+    review = h.preview(dict(modes={"volt": spec}, input_unit="V"), supervised=True)
+    with pytest.raises(Rejected, match=reason):
+        h.authorize(review)
 
 
 @pytest.mark.parametrize("component,limit", [("X", 3), ("Y", 4), ("R", 5), ("theta", 53)])
@@ -351,7 +375,6 @@ def test_6221_amplitude_and_compliance(tmp_path, wave):
                 max_step=.0001, call_hold_s=3)
     options = {}
     if wave != "dc":
-        spec.update(frequency=137)
         options["amplitude"] = "peak"
         if wave != "sine":
             spec.update(duty=50)
@@ -367,6 +390,8 @@ def test_6221_amplitude_and_compliance(tmp_path, wave):
             assert driver.peak == .0002 and reply.status["peak_to_peak_A"] == .0004
             factor = dict(sine=2**.5, ramp=3**.5, square=1)[wave]
             assert reply.status["rms_A"] == pytest.approx(.0002/factor)
+            driver.waveform_frequency = 271
+            assert d.get_output_status()["output"] == "on"
         else:
             assert driver.source_current == .0002
         d.output_switch("off")
@@ -377,6 +402,172 @@ def test_6221_amplitude_and_compliance(tmp_path, wave):
         assert not driver.source_enabled and not driver.running
     finally:
         s.reclaim()
+
+
+def test_6221_ac_runtime_settings(tmp_path):
+    driver = Current("sine")
+    meter = wrapper(Wrapper6221, driver, mea_mode="normal")
+    meter.info_dict["ac_dc"] = "ac"
+    cfg = dict(modes={"curr": dict(lower=0, upper=.001, compliance=2, max_step=.0001,
+                                   waveform="ac", call_hold_s=3)}, min_interval_s=.001)
+    legacy = Host(project=tmp_path, instrument=meter, instrument_id="dev",
+                  acceptance={("6221", "sine"): "s", ("6221", "square"): "q"})
+    assert legacy.preview(cfg)["waveforms"] == ["sine", "square"]
+    h = host(tmp_path, "dev", meter)
+    driver.waveform_function = "arbitrary"
+    with pytest.raises(Rejected, match="invalid_waveform"):
+        h.authorize(h.preview(cfg))
+    driver.waveform_function = "sine"
+    s = h.authorize(h.preview(cfg))
+    try:
+        c = Client.connect(s.file)
+        args = dict(type_str="curr", amplitude="peak")
+        with c.direct("dev") as d:
+            for bad in [dict(waveform="arbitrary"), dict(waveform="dc"), dict(duty=20), dict(frequency=0),
+                        dict(waveform="square", duty=101), dict(frequency=100001)]:
+                with pytest.raises(RequestError):
+                    d.ramp_output(.0002, **args, **bad)
+            assert driver.waveform_function == "sine" and not driver.source_enabled
+            first = d.ramp_output(.0002, waveform="square", duty=30, frequency=71, **args)
+            assert first.source["waveform"] == "square" and first.source["duty"] == 30
+            assert first.source["rms_A"] == .0002
+            assert driver.waveform_frequency == 71
+            change = d.uni_output(.0002, frequency=93, **args)
+            assert change.source["frequency"] == 93 and driver.waveform_dutycycle == 30
+            ramp = d.ramp_output(.0002, waveform="ramp", duty=50, **args)
+            assert ramp.source["rms_A"] == pytest.approx(.0002 / 3**.5)
+            sine = d.ramp_output(.0002, waveform="sine", **args)
+            assert sine.source["rms_A"] == pytest.approx(.0002 / 2**.5)
+            assert sine.source["frequency"] == 93 and "duty" not in sine.source
+        assert not driver.running and not driver.source_enabled
+    finally:
+        s.reclaim()
+
+
+def test_sr860_dynamic_offset(tmp_path):
+    from pyflexlab_ai.capture import Capture
+
+    class TracedSine(Sine):
+        def __setattr__(self, key, value):
+            super().__setattr__(key, value)
+            if key in ("level", "sine_dc_level") and hasattr(self, "trace"):
+                self.trace.append((self.level, self.sine_dc_level))
+
+    driver = TracedSine(1e-9)
+    meter = wrapper(WrapperSR860, driver)
+    spec = dict(lower=0, upper=.2, max_step=.02, call_hold_s=2, max_peak=.3,
+                max_offset_step=.03, allow_residual=True, allow_no_compliance=True)
+    cfg = dict(modes={"volt": spec}, min_interval_s=.001, input_unit="V")
+    h = host(tmp_path, "dev", meter)
+    driver.sine_dc_level = .01
+    with pytest.raises(Rejected, match="offset_changed"):
+        h.authorize(h.preview(cfg))
+    driver.sine_dc_level = 0
+    driver.trace = []
+    s, c = supervised(tmp_path, meter, cfg)
+    args = dict(type_str="volt", amplitude="rms")
+    try:
+        with c.direct("dev") as d:
+            with pytest.raises(RequestError, match="peak_limit_exceeded"):
+                d.ramp_output(.1, offset=.2, **args)
+            with pytest.raises(RequestError, match="invalid_offset_resolution"):
+                d.ramp_output(.1, offset=.00001, **args)
+            with pytest.raises(RequestError, match="use_ramp"):
+                d.uni_output(.01, offset=.1, **args)
+            assert driver.trace == []
+            assert d.sample_at(.2, offset=.01, **args).sample["offset_V"] == .01
+            assert d.sample_at(.02, offset=-.25, **args).sample["offset_V"] == -.25
+            with pytest.raises(RequestError, match="peak_limit_exceeded"):
+                d.ramp_output(.2, **args)
+            assert driver.sine_dc_level == -.25
+            d.ramp_output(.2, offset=.01, **args)
+        assert driver.trace[-1] == (1e-9, 0)
+        job = Capture(c, "dev", "lockin", 2, .01, mode="volt", value=.02,
+                      amplitude="rms", offset=.1)
+        job.start(lambda run_id: None, lambda capture: None)
+        assert job.wait(3)["state"] == "complete"
+        assert [row["offset_V"] for row in c.result(job.id).data] == [.1, .1]
+        d = c.direct("dev").__enter__()
+        d.ramp_output(.02, offset=.15, **args)
+    finally:
+        s.reclaim()
+    assert not s.alerts and driver.trace[-1] == (1e-9, 0)
+    for (level, offset), (_, previous) in zip(driver.trace, [(1e-9, 0)] + driver.trace):
+        assert abs(offset) + 2**.5 * level <= .3
+        assert abs(offset - previous) <= .0300000001
+
+
+def test_sr860_reclaim_during_offset_write(tmp_path):
+    class InterruptedSine(Sine):
+        def __setattr__(self, key, value):
+            super().__setattr__(key, value)
+            if key == "sine_dc_level" and hasattr(self, "offsets"):
+                self.offsets.append(value)
+                if value == .06:
+                    session.reclaim(wait=False)
+
+    driver = InterruptedSine(1e-9)
+    driver.offsets = []
+    meter = wrapper(WrapperSR860, driver)
+    spec = dict(lower=0, upper=.2, max_step=.02, max_peak=.3, max_offset_step=.03,
+                allow_residual=True, allow_no_compliance=True)
+    session, c = supervised(tmp_path, meter, dict(modes={"volt": spec}, min_interval_s=.001,
+                                                  input_unit="V"))
+    try:
+        run = c.call("begin", dict(instrument="dev"))
+        reply = c.call("ramp", dict(id=run.id, mode="volt", value=.02, amplitude="rms", offset=.15))
+        assert reply.error == "revoked" and session.closed.wait(2)
+        assert driver.offsets == [.03, .06, .03, 0]
+        assert driver.level == driver.floor and not session.alerts
+    finally:
+        session.reclaim()
+
+
+def test_lockin_capture_frequency_only_change(tmp_path):
+    meter = wrapper(WrapperSR830, Sine(.004))
+    spec = dict(lower=0, upper=.1, max_step=.02, call_hold_s=2,
+                allow_residual=True, allow_no_compliance=True)
+    s, c = supervised(tmp_path, meter, dict(modes={"volt": spec}, min_interval_s=.001,
+                                           input_unit="V"))
+    try:
+        direct = c.direct("dev")
+        direct.capture_plan = dict(mode="volt", amplitude="rms", value=.02, count=2,
+                                   interval_s=.1, duration_s=None, until=None, quantity="lockin")
+        with direct as d:
+            d.sample_at(.02, type_str="volt", amplitude="rms")
+            reply = d.ramp_output(.02, type_str="volt", amplitude="rms", frequency=275)
+            assert reply.capture["conditions_changed"]
+            d.read("lockin")
+        change, = c.result(d.id).capture["changes"]
+        assert change["after_point"] == 1
+        assert change["settings"]["frequency"] == dict(previous=173, target=275)
+        assert [row["frequency_Hz"] for row in c.result(d.id).data] == [173, 275]
+        from pyflexlab_ai.capture import Capture
+
+        job = Capture(c, "dev", "lockin", 2, .01, mode="volt", value=.02,
+                      amplitude="rms", frequency=83)
+        job.start(lambda run_id: None, lambda capture: None)
+        assert job.wait(3)["state"] == "complete"
+        assert [row["frequency_Hz"] for row in c.result(job.id).data] == [83, 83]
+    finally:
+        s.reclaim()
+
+
+def test_6221_frequency_grants(tmp_path):
+    meter = wrapper(Wrapper6221, Current("sine"), mea_mode="normal")
+    meter.info_dict["ac_dc"] = "ac"
+    h = host(tmp_path, "dev", meter)
+    spec = dict(lower=0, upper=.001, compliance=2, max_step=.0001, waveform="sine")
+    cfg = dict(modes={"curr": spec})
+    spec["frequency"] = 123
+    with pytest.raises(Rejected, match="frequency_changed"):
+        h.authorize(h.preview(cfg, supervised=True))
+    spec["waveform"] = "dc"
+    with pytest.raises(Rejected, match="invalid_fields"):
+        h.preview(cfg, supervised=True)
+    del spec["frequency"]
+    with pytest.raises(Rejected, match="configure_ordinary_source"):
+        h.authorize(h.preview(cfg, supervised=True))
 
 
 def test_lockin_read_refuses_mislabeled_data(tmp_path):

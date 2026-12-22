@@ -85,12 +85,14 @@ class Experiment:
         return self._dispatch(self._shutdown)
 
     def start_capture(self, instrument, quantity, count=None, interval_s=None, *, mode=None,
-                      value=None, amplitude=None, request_id=None, duration_s=None, until=None):
+                      value=None, amplitude=None, request_id=None, duration_s=None, until=None,
+                      frequency=None, offset=None):
         """Start one direct round and return its ID before sampling completes."""
         key = uuid4().hex if request_id is None else request_id
         plan = dict(instrument=instrument, quantity=quantity, count=count,
                     interval_s=interval_s, mode=mode, value=value, amplitude=amplitude,
-                    duration_s=duration_s, until=deepcopy(until), request_id=key)
+                    duration_s=duration_s, until=deepcopy(until), request_id=key,
+                    frequency=frequency, offset=offset)
         with self._capture_lock:
             if self._closed:
                 raise RuntimeError("Experiment closed")

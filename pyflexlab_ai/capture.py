@@ -27,7 +27,7 @@ class Capture:
 
     def __init__(self, client, instrument, quantity, count, interval_s, *,
                  mode=None, value=None, amplitude=None, request_id=None,
-                 duration_s=None, until=None):
+                 duration_s=None, until=None, frequency=None, offset=None):
         caps = member(client, instrument)
         limits = caps["limits"]
         if count is None and (duration_s is not None or until is not None):
@@ -59,6 +59,10 @@ class Capture:
         self._direct.capture_plan = dict(mode=mode, value=value, amplitude=amplitude,
                                          quantity=quantity, count=count, interval_s=interval_s,
                                          duration_s=duration_s, until=until)
+        if frequency is not None:
+            self._direct.capture_plan["frequency"] = frequency
+        if offset is not None:
+            self._direct.capture_plan["offset"] = offset
         self._duration = duration_s if until is None else None
         self._quantity, self._count, self._interval = quantity, count, interval_s
         self._check_interval = limits["heartbeat_s"]
@@ -140,7 +144,8 @@ class Capture:
             return
         d = self._direct
         source = self._mode is not None
-        params = dict(type_str=self._mode, amplitude=self._amplitude)
+        params = dict(type_str=self._mode, amplitude=self._amplitude,
+                      frequency=d.capture_plan.get("frequency"), offset=d.capture_plan.get("offset"))
         if source and self._count > 1:
             d.ramp_output(self._value, **params)
         due = monotonic()

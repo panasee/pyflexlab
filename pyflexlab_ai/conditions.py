@@ -56,12 +56,14 @@ class CaptureMonitor:
         duration = self.plan["duration_s"]
         return duration is not None and self.elapsed() >= duration
 
-    def adjusted(self, previous, target, action, status):
-        if previous != target:
+    def adjusted(self, previous, target, action, status, settings=None):
+        if previous != target or settings:
             self.changes.append(dict(after_point=len(self.attempts), timestamp=time(),
                                      previous=previous, target=target, action=action,
                                      mode=status["mode"], setpoint=status["setpoint"],
                                      actual=status["actual"], readback=status["readback"]))
+            if settings:
+                self.changes[-1]["settings"] = settings
 
     def observe(self, sample):
         index = len(self.attempts) + 1

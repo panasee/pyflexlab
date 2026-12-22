@@ -18,13 +18,15 @@ from pyflexlab_ai.experiment import Experiment
 
 
 @contextmanager
-def grant(project, *, hold=2, sense=None, **options):
+def grant(project, *, hold=2, between_rounds=None, sense=None, **options):
     meter = SimMeter()
     meter.setup(source_type="volt")
     meter.set_sense_model(sense or (lambda: meter.get_output_status()[0] / 1000))
     mode = dict(lower=0, upper=1, compliance=.002, max_step=.1)
     if hold is not None:
         mode["call_hold_s"] = hold
+    if between_rounds is not None:
+        mode["hold_s"] = between_rounds
     group = GroupHost(Host(project=project, instrument=meter),
                       Host(project=project, instrument=SimITC(instant=True), instrument_id="bath"))
     review = group.preview(dict(smu=dict(modes={"volt": mode}, min_interval_s=.001, **options),
@@ -300,6 +302,121 @@ def test_kernel_cells_archive_and_redaction(tmp_path):
             lab.execute_cell("x")
 
 
+def test_agent_flow_ordinary_recipe(tmp_path, monkeypatch):
+    import csv
+    from itertools import islice
+    from pyflexlab.ai import AgentFlow
+    from pyflexlab.file_organizer import FileOrganizer
+    from pyflexlab.measure_flow import MeasurementRecipe
+
+    monkeypatch.setattr(FileOrganizer, "_local_database_dir", None)
+    monkeypatch.setattr(FileOrganizer, "measure_types_json", None)
+    with grant(tmp_path) as session:
+        flow = AgentFlow(Client.connect(session.file))
+        sense = flow.sense_apply
+        monkeypatch.setattr(flow, "sense_apply", lambda *a, **kw: islice(sense(*a, **kw), 2))
+        recipe = MeasurementRecipe(
+            ("V_sense_dc",), args=("", 1, 0), wrapper_lst=[SimMeter(sense_model=lambda: .25)],
+            measure_kwargs={"with_timer": False},
+        )
+        path = flow.run_recipe(recipe)["file_path"]
+        assert path.is_relative_to(tmp_path / "AI" / "recipes")
+        with path.open() as stream:
+            assert [float(row["V"]) for row in csv.DictReader(stream)] == [.25, .25]
+        with pytest.raises(FileExistsError):
+            flow.run_recipe(recipe)
+        assert not (tmp_path / "project_record.json").exists()
+
+
+def test_kernel_native_visa_and_custom_data(tmp_path):
+    """Real PyVISA-py transport to a loopback-only identity responder. No lab devices."""
+    import csv
+    from socketserver import StreamRequestHandler, TCPServer
+    from threading import Thread
+
+    received = []
+
+    class Identity(StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(5)
+            received.append(self.rfile.readline())
+            self.wfile.write(b"PyFlexLab,SimMeter,offline,1\n")
+
+    with TCPServer(("127.0.0.1", 0), Identity) as server:
+        meter = SimMeter()
+        meter.setup(source_type="volt")
+        meter.set_sense_model(lambda: meter.get_output_status()[0] / 1000)
+        meter._pylab_resource = f"TCPIP0::127.0.0.1::{server.server_address[1]}::SOCKET"
+        host = Host(project=tmp_path, instrument=meter)
+        mode = dict(lower=0, upper=1, compliance=.002, max_step=.1, allow_pulse=True, call_hold_s=5)
+        session = host.authorize(host.preview(dict(modes={"volt": mode}, min_interval_s=.001)))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with Experiment(session.file) as lab:
+                notebook = Path(lab.start_kernel()["notebook"])
+                reply = lab.execute_cell("""
+import pyvisa
+caps = client.capabilities()
+assert not caps.native['host_enforced'] and not caps.native['host_busy']
+assert caps.limits['project'] == str(proj_path)
+rm = pyvisa.ResourceManager('@py')
+try:
+    with rm.open_resource(caps.limits['resource'], open_timeout=2000, timeout=2000,
+                          read_termination='\\n', write_termination='\\n') as inst:
+        identity = inst.query('*IDN?')
+        print(identity)
+finally:
+    rm.close()
+""")
+                assert reply["ok"] and "PyFlexLab,SimMeter,offline" in str(reply), reply
+                assert received == [b"*IDN?\n"] and session.rounds == 0
+                reply = lab.execute_cell("""
+import csv
+with client.direct("smu", auto_analysis=False) as smu:
+    smu.uni_output(.8, type_str="volt", pulse=True)
+    point = smu.sample_at(.1, type_str="volt", pulse=True)
+    smu.output_switch("off")
+resistance = point.sample["actual"] / point.reading
+with (proj_path / "AI" / "manual.csv").open("x", newline="") as stream:
+    writer = csv.writer(stream)
+    writer.writerow(["V_read", "I_read", "R_ohm"])
+    writer.writerow([point.sample["actual"], point.reading, resistance])
+""")
+                assert reply["ok"], reply
+                with (tmp_path / "AI" / "manual.csv").open() as stream:
+                    row, = csv.DictReader(stream)
+                assert float(row["R_ohm"]) == pytest.approx(1000)
+                assert session.rounds == 1 and session.smu.output == "off"
+                assert "PyFlexLab,SimMeter,offline" in notebook.read_text(encoding="utf-8")
+                recipe = lab.execute_cell("""
+from pyflexlab.ai import AgentFlow
+from pyflexlab.measure_flow import MeasurementRecipe, RecordSource
+flow = AgentFlow(client)
+def points():
+    with client.direct("smu", auto_analysis=False) as meter:
+        for voltage in (.1, .2):
+            yield voltage, meter.sample_at(voltage, type_str="volt").reading
+record = RecordSource(points, ("V", "A"), flow.proj_path / "curve.csv")
+plan = MeasurementRecipe((), record_source=record)
+flow.run_recipe(plan)
+""")
+                assert recipe["ok"], recipe
+                curve, = (tmp_path / "AI" / "recipes").glob("*/curve.csv")
+                with curve.open() as stream:
+                    assert [float(r["A"]) for r in csv.DictReader(stream)] == [.0001, .0002]
+                assert not (tmp_path / "project_record.json").exists()
+                duplicate = lab.execute_cell("flow.run_recipe(plan)")
+                assert not duplicate["ok"] and duplicate["outputs"][-1]["ename"] == "FileExistsError", duplicate
+                assert session.rounds == 2 and not curve.with_suffix(".csv.bak").exists()
+                delete = lab.execute_cell("(proj_path / 'AI' / 'manual.csv').unlink()")
+                assert not delete["ok"] and delete["outputs"][-1]["ename"] == "PermissionError", delete
+        finally:
+            session.reclaim()
+            server.shutdown()
+            thread.join(5)
+
+
 def test_guard_external_project_and_database(tmp_path):
     from pyflexlab_ai._project_guard import FileChanges
 
@@ -442,7 +559,8 @@ def test_project_mcp_requires_explicit_handoff(tmp_path):
 
 
 @pytest.mark.parametrize("structured", [True, False])
-def test_mcp_stdio(tmp_path, structured):
+def test_mcp_stdio(tmp_path, structured, monkeypatch):
+    monkeypatch.setattr("pyflexlab.ai.policy._process_limits", {})
     mcp = pytest.importorskip("mcp", reason="Install the optional ai-mcp extra for stdio tests")
     from mcp.client.stdio import stdio_client
 
@@ -467,12 +585,22 @@ def test_mcp_stdio(tmp_path, structured):
 
             assert (await call("heartbeat"))["ok"]
             if structured:
+                limits = dict(changes=dict(max_points=5200))
+                denied = await call("set_session_limits", **limits, user_approved=False)
+                assert denied["error"] == "user_approval_required"
+                assert (await call("set_session_limits", **limits, user_approved=True))["ok"]
+                members = (await call("capabilities"))["instruments"]
+                assert all(v["limits"]["max_points"] == 5200 for v in members.values())
                 rid = (await call("begin", instrument="smu", request_id="open"))["id"]
                 args = dict(run_id=rid, action="sample-at", mode="volt", value=1.)
+                denied = await call("source", **args, pulse=True, request_id="pulse")
+                assert denied["error"] == "pulse_not_allowed"
                 point = await call("source", **args, request_id="measure")
                 assert point["reading"] == .001
                 assert not (await call("source", **dict(args, value=2.), request_id="bad"))["ok"]
-                assert (await call("direct", run_id=rid, action="end", request_id="finish"))["ok"]
+                held = await call("direct", run_id=rid, action="end", request_id="finish",
+                                  hold_value=.2)
+                assert held["ok"] and held["status"]["setpoint"] == .2
                 cap = await call("start_capture", instrument="smu", quantity="curr",
                                  interval_s=.12, mode="volt", value=1, request_id="dynamic",
                                  duration_s=.35, until=dict(kind="below", window=2, value=.0006))
@@ -516,5 +644,5 @@ def test_mcp_stdio(tmp_path, structured):
             path = Path((await call("export_notebook"))["path"])
             assert rid in path.read_text(encoding="utf-8")
 
-    with grant(tmp_path) as session:
+    with grant(tmp_path, between_rounds=2) as session:
         asyncio.run(check(session))

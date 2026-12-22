@@ -141,6 +141,8 @@ class GroupSession:
             require(isinstance(data, dict))
             with self.lock:
                 require(not self.reason, "revoked", reason=self.reason)
+                if action == "set-session-limits":
+                    return Session._set_limits(data, self.members.values())
                 if action in ("end-session", "heartbeat", "capabilities"):
                     fields(data)
                     if action == "end-session":
